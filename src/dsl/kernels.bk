@@ -1,0 +1,74 @@
+# BareKernel DSL (.bk) — Declarative Split-Bitplane & LUT-SIMD Kernel Specifications
+# Compiled by src/dsl/bkc.py into:
+#   - build/gen/bk_neon.S  (Apple Silicon ARM64 NEON Horner-bitplane ldnp+sdot & pure tbl LUT-SIMD kernels)
+#   - build/gen/bk_metal.h (Apple Metal GPU coalesced uint32 exact & progressive split-bitplane shaders)
+
+format BP4 {
+    type_id      = 47
+    tile_rows    = 32
+    tile_cols    = 32
+    block_bytes  = 576
+    layout       = per_tile_planes
+    # Coalesced SoA 3-plane layout (4 uint loads/row on GPU, ldnp streaming on CPU):
+    #   Plane H2 (320 B/block): 64B fp16 scales + 256B pair-packed 2 MSBs (hi2 = q >> 2)
+    #   Plane M1 (128 B/block): 128B 1-bit plane (m1 = (q >> 1) & 1, 1 uint32 per row)
+    #   Plane L1 (128 B/block): 128B 1-bit plane (l1 = q & 1, 1 uint32 per row)
+    plane H2 { stride = 320, scales = f16[32] @ 0, bits = [hi2 @ 64] }
+    plane M1 { stride = 128, bits = [m1 @ 0] }
+    plane L1 { stride = 128, bits = [l1 @ 0] }
+}
+
+# Exact lossless 4-bit bitplane dot product: v = d * (4*hi2 + 2*m1 + l1 - 8)
+# Horner evaluation on CPU (ldnp + sdot, 100% DRAM-bound); 4 coalesced uint loads on Metal!
+kernel bp4_exact {
+    format   = BP4
+    planes   = [hi2, m1, l1]
+    weights  = [4, 2, 1]
+    bias_num = -8
+    rshift   = 0
+    neon_sym = k_bp4_dot_32x1
+    neon_mm  = k_bp4_mm_32x8
+    neon_f16 = k_bp4_unpack_f16
+    metal_id = 47
+    metal_fused = true
+}
+
+# Progressive 3-bit draft: skips Plane L1 (-22.2% DRAM), unbiased midpoint v = d * (2*((hi2<<1)|m1) - 7.5)
+# Exact integer formula: (4*(2*hi2 + m1) - 15*xsum) * 0.5 * d
+kernel bp4_draft3 {
+    format   = BP4
+    planes   = [hi2, m1]
+    weights  = [8, 4]
+    bias_num = -15
+    rshift   = 1
+    neon_sym = k_bp4_h3_dot_32x1
+    metal_id = 48
+    metal_fused = true
+}
+
+# Progressive 2-bit draft: skips Planes M1 + L1 (-44.4% DRAM), unbiased midpoint v = d * (4*hi2 - 6.5)
+# Exact integer formula: (8*hi2 - 13*xsum) * 0.5 * d
+kernel bp4_draft2 {
+    format   = BP4
+    planes   = [hi2]
+    weights  = [8]
+    bias_num = -13
+    rshift   = 1
+    neon_sym = k_bp4_h2_dot_32x1
+    metal_id = 49
+    metal_fused = true
+}
+
+# Pure LUT-SIMD (tbl, zero multiplication) 2-bit affine kernel for existing TYPE_B2 tiles
+kernel b2_lut {
+    format   = B2_TILE
+    mode     = affine_u2_lut
+    neon_sym = k_b2_lut_32x1
+}
+
+# Pure LUT-SIMD (zero multiplication) ternary {-1, 0, +1} 2-bit kernel for TQ2_0
+kernel tq2_lut {
+    format   = TQ2_0
+    mode     = ternary_tbl
+    neon_sym = k_tq2_lut_32x1
+}

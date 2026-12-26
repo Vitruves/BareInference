@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="BareInference">
+<title>BareInference</title>
+<clipPath id="b"><path d="M328.1 0C392.5 0 424.7 0 449.2 12.5A114.9 114.9 0 0 1 499.5 62.8C512 87.3 512 119.5 512 183.9L512 328.1C512 392.5 512 424.7 499.5 449.2A114.9 114.9 0 0 1 449.2 499.5C424.7 512 392.5 512 328.1 512L183.9 512C119.5 512 87.3 512 62.8 499.5A114.9 114.9 0 0 1 12.5 449.2C0 424.7 0 392.5 0 328.1L0 183.9C0 119.5 0 87.3 12.5 62.8A114.9 114.9 0 0 1 62.8 12.5C87.3 0 119.5 0 183.9 0Z"/></clipPath>
+<g clip-path="url(#b)"><g transform="translate(0 0) scale(0.62136) translate(118) skewX(-12)">
+<path fill="#2B59FF" d="M400 -40H1300V900H440V386H400Z"/>
+<path fill="#A9C1FF" d="M184 -30H410A208 208 0 0 1 410 386V394H184Z"/>
+<path fill="#EAF0FF" d="M214 54H410A124 124 0 0 1 410 302H214Z"/>
+<path fill="#FF6B4A" d="M184 386H464A235 235 0 0 1 464 856H184Z"/>
+<path fill="#FF9A5C" d="M214 482H464A139 139 0 0 1 464 760H214Z"/>
+<path fill="#0B1440" d="M-300 -40H216V900H-300Z"/>
+</g></g>
+</svg>
