@@ -319,7 +319,9 @@ extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
 
 static void print_banner(FILE *to) {
-    fputs(bare_tty_color(to) ? bare_banner_ansi : bare_banner_plain, to);
+    int color = bare_tty_color(to);
+    if (color) fputc('\n', to);                // a line of air above the blocks, in a terminal
+    fputs(color ? bare_banner_ansi : bare_banner_plain, to);
 }
 
 void cli_version(FILE *to) {

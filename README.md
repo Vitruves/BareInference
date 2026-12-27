@@ -14,7 +14,7 @@ bare infere model.gguf "What is 2+2?"
 
 Or build from a local checkout: `make -j8 && ./bare infere model.gguf "What is 2+2?"`.
 
-<p><img src="assets/readme/separator-1.svg" alt="" width="100%"></p>
+<p><br><img src="assets/readme/separator-1.svg" alt="" width="100%"></p>
 
 ### Performance
 
@@ -22,11 +22,11 @@ Or build from a local checkout: `make -j8 && ./bare infere model.gguf "What is 2
 <p>
   <picture>
     <source media="(max-width: 600px)" srcset="assets/readme/stats-narrow.svg">
-    <img src="assets/readme/stats.svg" alt="Column charts of the tokens per second of bare and llama.cpp when they write an answer, each program in its fastest mode, best of 3 runs, by the size of the model as a multiple of the 16 GiB of memory: six models that fit, one of them with MLX too, and three models larger than the memory, among them Llama 4 Scout at 3.5 times the memory, which bare runs at 1.4 tokens per second and llama.cpp never loads. The figures are in the table below" width="100%">
+    <img src="assets/readme/stats.svg" alt="Column charts of the tokens per second of bare and llama.cpp when they write an answer, each program in its fastest mode, best of 3 runs, by the size of the model as a multiple of the 16 GiB of memory, with how many times sooner bare has loaded the model: six models that fit, one of them with MLX too, and four models larger than the memory, among them Qwen4 in Q8_0 at 3.5 times the memory, 9.2 tokens per second with bare and 0.4 with llama.cpp, and Llama 4 Scout, which bare runs at 1.4 tokens per second and llama.cpp never loads. The figures are in the table below" width="100%">
   </picture>
 </p>
 
-Tokens per second when writing the answer, best of 3 runs, on a MacBook Air M3 with 16 GiB. `× RAM` is the size of the model over the memory.
+Tokens per second when writing the answer, best of 3 runs, on a MacBook Air M3 with 16 GiB. `× RAM` is the size of the model over the memory, `load` how many times sooner `bare` has loaded it than llama.cpp, or its own loading time where llama.cpp gives none.
 
 <details>
 <summary>The figures as a table</summary>
@@ -41,7 +41,32 @@ Tokens per second when writing the answer, best of 3 runs, on a MacBook Air M3 w
 | gpt-oss 20B | MXFP4 | 0.68 | **36.9** | 8.9 | 32.8 | 10.3 | 32.9 |
 | Qwen3 30B-A3B | Q4_0 | 1.0 | **21.3** | 7.7 | 20.1 | 5.1 | 2.2 |
 | Qwen4 35B-A3B | IQ2_S | 1.5 | 25.5 | 8.2 | **26.4** | 8.7 | 15.6 |
+| Qwen4 35B-A3B | Q8_0 | 3.5 | **9.2** | – | 8.7 | stopped after 18 min | 0.4 |
 | Llama 4 Scout 17B-16E | Q4_0 | 3.5 | 1.3 | 1.1 | **1.4** | never loads | never loads |
+
+Qwen4 in Q8_0 is one run of each program. llama.cpp gave no answer with `-ngl 0` or with `--cpu-moe`: both were stopped after 18 minutes.
+
+</details>
+
+<details>
+<summary>The loading times</summary>
+
+Seconds until the model is loaded, each program in the mode of the chart:
+
+| Model | `bare` | llama.cpp | `bare` is ready |
+|---|---:|---:|---:|
+| Hy-MT2 1.8B | 0.05 | 2.2 | 42× sooner |
+| Qwen3.5 4B | 0.13 | 1.9 | 14× sooner |
+| Ministral 3 3B | 0.09 | 1.6 | 18× sooner |
+| Llama 3.1 8B | 0.15 | 3.3 | 23× sooner |
+| Gemma 4 12B | 0.44 | ~4.7 | ~11× sooner |
+| gpt-oss 20B | 0.73 | ~13 | ~18× sooner |
+| Qwen3 30B-A3B | 0.12 | ~65 | ~500× sooner |
+| Qwen4 35B-A3B, IQ2_S | 0.33 | ~16 | ~47× sooner |
+| Qwen4 35B-A3B, Q8_0 | 0.34 | ~140 | ~400× sooner |
+| Llama 4 Scout 17B-16E | 0.83 | never loads | – |
+
+llama.cpp does not print its loading time. The first four lines are a stopwatch on both programs, from the start of the command to the moment the model is ready for the prompt, best of 3 runs with the file already in the memory of macOS (2 runs of llama.cpp for Llama 3.1). The lines with `~` are estimates from one run: the duration of the llama.cpp command less its reading and its writing, against the load that `bare` prints. For Qwen4 in Q8_0 the whole answer took 8 min 42 s with llama.cpp and 16 s with `bare`; its speed is printed with one digit, so its loading time lies between 90 and 175 seconds.
 
 </details>
 
@@ -144,7 +169,28 @@ Seconds to the first token with `bare`, for a one-line question, the same day. "
 </details>
 <!-- stats:end -->
 
-<p><img src="assets/readme/separator-2.svg" alt="" width="100%"></p>
+<p><br><img src="assets/readme/separator-2.svg" alt="" width="100%"></p>
+
+### Supported models
+
+| You have | To run it |
+|---|---|
+| A GGUF file (v2 or v3, one file or split in parts), in any of the 23 GGML formats | `bare infere model.gguf "..."` |
+| A `.bare` or `.br` file | `bare infere model.bare "..."` |
+| The folder of a PyTorch or MLX model (`config.json`, `tokenizer.json`, `.safetensors` or `pytorch_model*.bin`) | `bare convert FOLDER` makes a `.bare` file from it, without Python |
+
+- **On the CPU and the GPU:** Llama, Qwen2, Qwen2.5, Qwen3, Qwen3.5, Mistral, Gemma 2, 3 and 4, Phi-3 and GLM-4.
+- **On the CPU, with the GPU for the experts of some:** more than 100 other architectures, among them mixtures of experts (Qwen4, Qwen3-MoE, gpt-oss, Llama 4, GLM-4 MoE, MiniMax), latent attention (DeepSeek, Kimi), state spaces (Mamba, Nemotron-H, Falcon-H1, Jamba, Granite hybrid, LFM2) and RWKV-7. Most were checked on small random models, not on real files.
+- **From a folder:** Llama, Mistral, Qwen2, Qwen3, Qwen3.5, Gemma 1 to 3 and Phi-3, text only, in BF16, F16, F32 or quantized by MLX. Any other architecture runs from a GGUF file.
+
+<details>
+<summary>The 23 GGML formats</summary>
+
+`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `TQ1_0`, `TQ2_0`, `MXFP4`.
+
+</details>
+
+<p><br><img src="assets/readme/separator-3.svg" alt="" width="100%"></p>
 
 ### How it works
 
@@ -156,9 +202,9 @@ There is nothing to configure: `bare` reads the architecture and the weight form
 
 Without a flag, `bare` chooses. A model larger than the memory runs too: what fits stays in memory, the rest is read from the disk, and `--memory` sets how much the weights may take.
 
-The program links to macOS only, no other library. Llama, Qwen, Gemma, Mistral, Phi and GLM models run on the CPU and the GPU. More than 100 other architectures run on the CPU, most of them checked on small random models, not on real files.
+The program links to macOS only, no other library.
 
-<p><img src="assets/readme/separator-3.svg" alt="" width="100%"></p>
+<p><br><img src="assets/readme/separator-4.svg" alt="" width="100%"></p>
 
 ### Supported Macs
 
@@ -171,7 +217,7 @@ The program links to macOS only, no other library. Llama, Qwen, Gemma, Mistral, 
 
 Building needs macOS 15 or later, Xcode with its Metal toolchain, and Python 3. When available, the offline compiler builds a pipeline archive for the local GPU. Only a matching GPU family receives the verified hand-written BP4 kernels. Missing pipelines use the embedded Metal library. `./bare audit` checks every kernel on your Mac.
 
-<p><img src="assets/readme/separator-4.svg" alt="" width="100%"></p>
+<p><br><img src="assets/readme/separator-5.svg" alt="" width="100%"></p>
 
 ### Command line
 
@@ -200,7 +246,7 @@ bare help [COMMAND]                         # lists the options
 
 `-v` adds model info and TTFT, `-vv` also shows the memory and the load of the CPU and the GPU, `-vvv` prints the prompt and its tokens, and `infere --bench` measures the speed without a prompt. `curl -fsSL https://raw.githubusercontent.com/Vitruves/BareInference/main/install.sh | sh` (or `make install`) puts `bare` and its shell completions in `~/.local`.
 
-<p><img src="assets/readme/separator-5.svg" alt="" width="100%"></p>
+<p><br><img src="assets/readme/separator-6.svg" alt="" width="100%"></p>
 
 ### Smaller and faster models
 
@@ -259,7 +305,7 @@ Fewer bits mean a smaller file, less memory and usually more speed, at some cost
 
 `bare convert --more-documentation` prints the full `.bare` v3 binary specification and tile layouts, and `bare help formats` lists the quick format table. The [reference](docs/reference.md) covers the modes, PyTorch and MLX models, the source code and the tests.
 
-<p><img src="assets/readme/separator-6.svg" alt="" width="100%"></p>
+<p><br><img src="assets/readme/separator-7.svg" alt="" width="100%"></p>
 
 ### License
 
