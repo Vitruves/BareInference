@@ -7,7 +7,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/Vitruves/BareInference/main/install.sh | sh
 #
-# Auto-detects Mac compatibility before installing and verifies CPU/SIMD/AMX/GPU
+# Auto-detects Mac compatibility before installing and verifies CPU/SIMD/AMX/GPU,
 # with 'bare audit' right after; removes everything automatically if incompatible.
 
 set -eu
