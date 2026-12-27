@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Weight formats for the GPU. A format says how to read weights; the kernels in products.metal say what to do with them.
 // Codes become floats through unpack_snorm4x8, one instruction for four of them, hence scales 127 times too large.
 #pragma once
@@ -29,6 +33,11 @@ inline uint spread(uint bits) { return (bits & 15) * 0x00204081u & 0x01010101u; 
 constant float NONLINEAR[16] = {-1, -104 / 127.f, -83 / 127.f, -65 / 127.f, -49 / 127.f, -35 / 127.f, -22 / 127.f, -10 / 127.f,
                                 1 / 127.f, 13 / 127.f, 25 / 127.f, 38 / 127.f, 53 / 127.f, 69 / 127.f, 89 / 127.f, 113 / 127.f};
 constant float MINIFLOAT[16] = {0, 1 / 127.f, 2 / 127.f, 3 / 127.f, 4 / 127.f, 6 / 127.f, 8 / 127.f, 12 / 127.f, -0.f, -1 / 127.f, -2 / 127.f, -3 / 127.f, -4 / 127.f, -6 / 127.f, -8 / 127.f, -12 / 127.f};
+// Exact power-of-2 / integer FP16 LUTs (zero mantissa rounding, zero FP16 overflow!)
+constant half NONLINEAR_H[16] = {-127 / 128.0h, -104 / 128.0h, -83 / 128.0h, -65 / 128.0h, -49 / 128.0h, -35 / 128.0h, -22 / 128.0h, -10 / 128.0h,
+                                   1 / 128.0h,   13 / 128.0h,  25 / 128.0h,  38 / 128.0h,  53 / 128.0h,  69 / 128.0h,  89 / 128.0h, 113 / 128.0h};
+constant half MINIFLOAT_H[16] = {0, 1, 2, 3, 4, 6, 8, 12, -0.0h, -1, -2, -3, -4, -6, -8, -12};
+inline half4 look_h(constant half *table, uint q) { return half4(table[q & 15], table[q >> 8 & 15], table[q >> 16 & 15], table[q >> 24 & 15]); }
 // Optimal 1+5+10 hexagonal 2D Gaussian 16-centroid codebook / 127 (matches bare_vq2_cb0/1 in simd.c)
 constant float2 VQ2_CB[16] = {
     {   0 / 127.f,    0 / 127.f}, {  52 / 127.f,   15 / 127.f}, {   1 / 127.f,   55 / 127.f}, { -52 / 127.f,   18 / 127.f},
@@ -174,13 +183,43 @@ struct IQ3_S { enum { BYTES = 110, NIBBLES = 0, HAS_MIN = 0, HALF_DOT = 1 };
     }
     static Eight  get  (bytes w, uint l) { float d; uint2 q = read(w, l, d); return {codes(q.x), codes(q.y), d, 0}; }
     static EightH get_h(bytes w, uint l) { float d; uint2 q = read(w, l, d); return {codes_h(q.x), codes_h(q.y), d, 0}; } };
-constant ushort IQ2_GRID[1024] = {IQ2_S_GRID};
-struct IQ2_S { enum { BYTES = 82, NIBBLES = 0, HAS_MIN = 0, HALF_DOT = 1 };         // see iq2.h
-    static uint sizes(uint q) { q = (q | q << 6 | q << 12 | q << 18) & 0x03030303u; return 0x08080808u + q * 17 + (q >> 1 & 0x01010101u); }      // 4 x 2 bits
+// The eight magnitudes of an IQ2_S index are constant. Expand the 2-bit
+// entries at compile time so each lane loads two words ready for the signs.
+struct IQ2Magnitudes {
+    uint2 entries[1024];
+    static constexpr uint sizes(uint q) {
+        q = (q | q << 6 | q << 12 | q << 18) & 0x03030303u;
+        return 0x08080808u + q * 17 + (q >> 1 & 0x01010101u);
+    }
+    constexpr IQ2Magnitudes() : entries{} {
+        constexpr ushort packed[] = {IQ2_S_GRID};
+        for (uint i = 0; i < 1024; i++) entries[i] = uint2(sizes(packed[i] & 255), sizes(packed[i] >> 8));
+    }
+};
+constant IQ2Magnitudes IQ2_GRID = IQ2Magnitudes();
+struct IQ2_S { enum { BYTES = 82, NIBBLES = 0, HAS_MIN = 0, HALF_DOT = 1 };
     static uint2 read(bytes w, uint l, thread float &d) {
-        uint q = IQ2_GRID[w[2 + l] | (uint(w[66 + (l >> 2)]) >> (l & 3) * 2 & 3) << 8], s = w[34 + l];
+        uint2 q = IQ2_GRID.entries[w[2 + l] | (uint(w[66 + (l >> 2)]) >> (l & 3) * 2 & 3) << 8];
+        uint s = w[34 + l];
         d = at<half>(w) * 15.875f * ((uint(w[74 + (l >> 2)]) >> (l & 2) * 2 & 15) << 1 | 1);
-        return {negate(sizes(q & 255), s), negate(sizes(q >> 8), s >> 4)};
+        return {negate(q.x, s), negate(q.y, s >> 4)};
+    }
+    static Eight  get  (bytes w, uint l) { float d; uint2 q = read(w, l, d); return {codes(q.x), codes(q.y), d, 0}; }
+    static EightH get_h(bytes w, uint l) { float d; uint2 q = read(w, l, d); return {codes_h(q.x), codes_h(q.y), d, 0}; } };
+constant ushort IQ2_GRID_XXS[256] = {IQ2_XXS_GRID}, IQ2_GRID_XS[512] = {IQ2_XS_GRID};
+struct IQ2_XXS { enum { BYTES = 66, NIBBLES = 0, HAS_MIN = 0, HALF_DOT = 1 };
+    static uint2 read(bytes w, uint l, thread float &d) {
+        uint v = u32(w + 6 + (l >> 2) * 8), s = v >> (l & 3) * 7 & 127, q = IQ2_GRID_XXS[w[2 + (l >> 2) * 8 + (l & 3)]]; s |= popcount(s) << 7;
+        d = at<half>(w) * 15.875f * (v >> 28 << 1 | 1);
+        return {negate(IQ2Magnitudes::sizes(q & 255), s), negate(IQ2Magnitudes::sizes(q >> 8), s >> 4)};
+    }
+    static Eight  get  (bytes w, uint l) { float d; uint2 q = read(w, l, d); return {codes(q.x), codes(q.y), d, 0}; }
+    static EightH get_h(bytes w, uint l) { float d; uint2 q = read(w, l, d); return {codes_h(q.x), codes_h(q.y), d, 0}; } };
+struct IQ2_XS { enum { BYTES = 74, NIBBLES = 0, HAS_MIN = 0, HALF_DOT = 1 };
+    static uint2 read(bytes w, uint l, thread float &d) {
+        uint v = at<ushort>(w + 2 + l * 2), s = v >> 9, q = IQ2_GRID_XS[v & 511]; s |= popcount(s) << 7;
+        d = at<half>(w) * 15.875f * ((uint(w[66 + (l >> 2)]) >> (l & 2) * 2 & 15) << 1 | 1);
+        return {negate(IQ2Magnitudes::sizes(q & 255), s), negate(IQ2Magnitudes::sizes(q >> 8), s >> 4)};
     }
     static Eight  get  (bytes w, uint l) { float d; uint2 q = read(w, l, d); return {codes(q.x), codes(q.y), d, 0}; }
     static EightH get_h(bytes w, uint l) { float d; uint2 q = read(w, l, d); return {codes_h(q.x), codes_h(q.y), d, 0}; } };
@@ -253,39 +292,75 @@ template <typename F> inline float2 dot_rows(bytes w, bytes w2, device const hal
 
 // ggml's numbers
 #define ROW_FORMATS(X) X(0, F32) X(1, F16) X(2, Q4_0) X(3, Q4_1) X(6, Q5_0) X(7, Q5_1) X(8, Q8_0) X(10, Q2_K) X(11, Q3_K) X(12, Q4_K) X(13, Q5_K) \
-                       X(14, Q6_K) X(18, IQ3_XXS) X(20, IQ4_NL) X(21, IQ3_S) X(22, IQ2_S) X(23, IQ4_XS) X(30, BF16) X(34, TQ1_0) X(35, TQ2_0) X(39, MXFP4)
+                       X(14, Q6_K) X(16, IQ2_XXS) X(17, IQ2_XS) X(18, IQ3_XXS) X(20, IQ4_NL) X(21, IQ3_S) X(22, IQ2_S) X(23, IQ4_XS) X(30, BF16) X(34, TQ1_0) X(35, TQ2_0) X(39, MXFP4)
 
 // ---- Tiles of 32 rows x 32 columns: 32 scales (fp16), minimums or not, then for each 4 columns the codes of the 32 rows, so
 // that a SIMD group, one lane per row, reads whole cache lines. get = weights of row l in columns 4 g to 4 g + 3, / scale.
 inline uint word(bytes w, uint from, uint l) { return ((device const uint *)(w + from))[l]; }
 inline float2 scale(bytes w, uint l) { return float2(((device const half *)w)[l] * 127.0f, 0); }
 inline float2 affine(bytes w, uint l) { return float2(((device const half *)w)[l] * 127.0f, ((device const half *)w)[32 + l]); }
+inline float2 scale_h(bytes w, uint l) { return float2(((device const half *)w)[l], 0); }
+inline float2 scale128_h(bytes w, uint l) { return float2(((device const half *)w)[l] * 128.0f, 0); }
+inline float2 affine_h(bytes w, uint l) { return float2(((device const half *)w)[l], ((device const half *)w)[32 + l]); }
 
 struct B8  { enum { BYTES = 1088, HAS_MIN = 0 }; static float2 dm(bytes w, uint l) { return scale(w, l); }        // also called G8
-    static float4 get(bytes w, uint l, uint g) { return codes(word(w, 64 + g * 128, l)); } };
+    static float4 get(bytes w, uint l, uint g) { return codes(word(w, 64 + g * 128, l)); }
+    static float2 dm_h(bytes w, uint l) { return scale128_h(w, l); }
+    static half4  get_h(bytes w, uint l, uint g) { return half4(as_type<char4>(word(w, 64 + g * 128, l))) * half(0.0078125h); } };
 struct G4  { enum { BYTES = 576,  HAS_MIN = 0 }; static float2 dm(bytes w, uint l) { return scale(w, l); }        // neighbours share a byte
-    static float4 get(bytes w, uint l, uint g) { return below(word(w, 64 + g / 2 * 128, l) >> (g & 1) * 4 & 0x0F0F0F0Fu, 8); } };
+    static float4 get(bytes w, uint l, uint g) { return below(word(w, 64 + g / 2 * 128, l) >> (g & 1) * 4 & 0x0F0F0F0Fu, 8); }
+    static float2 dm_h(bytes w, uint l) { return scale_h(w, l); }
+    static half4  get_h(bytes w, uint l, uint g) { return half4(as_type<uchar4>(word(w, 64 + g / 2 * 128, l) >> (g & 1) * 4 & 0x0F0F0F0Fu)) - half4(8); } };
 inline uint nibble(bytes w, uint from, uint l, uint g) { return word(w, from + (g & 3) * 128, l) >> (g & 4) & 0x0F0F0F0Fu; }     // columns 16 apart do
 inline uint pair(bytes w, uint from, uint l, uint g) { return word(w, from + (g & 1) * 128, l) >> g / 2 * 2 & 0x03030303u; }
 inline uint one(bytes w, uint from, uint l, uint g) { return word(w, from, l) >> g & 0x01010101u; }
 struct B4  { enum { BYTES = 576,  HAS_MIN = 0 }; static float2 dm(bytes w, uint l) { return scale(w, l); }
-    static float4 get(bytes w, uint l, uint g) { return below(nibble(w, 64, l, g), 8); } };
+    static float4 get(bytes w, uint l, uint g) { return below(nibble(w, 64, l, g), 8); }
+    static float2 dm_h(bytes w, uint l) { return scale_h(w, l); }
+    static half4  get_h(bytes w, uint l, uint g) { return half4(as_type<uchar4>(nibble(w, 64, l, g))) - half4(8); } };
 struct B4A { enum { BYTES = 640,  HAS_MIN = 1 }; static float2 dm(bytes w, uint l) { return affine(w, l); }
-    static float4 get(bytes w, uint l, uint g) { return codes(nibble(w, 128, l, g)); } };
+    static float4 get(bytes w, uint l, uint g) { return codes(nibble(w, 128, l, g)); }
+    static float2 dm_h(bytes w, uint l) { return affine_h(w, l); }
+    static half4  get_h(bytes w, uint l, uint g) { return half4(as_type<uchar4>(nibble(w, 128, l, g))); } };
 struct B4I { enum { BYTES = 576,  HAS_MIN = 0 }; static float2 dm(bytes w, uint l) { return scale(w, l); }
-    static float4 get(bytes w, uint l, uint g) { return look(NONLINEAR, nibble(w, 64, l, g)); } };
+    static float4 get(bytes w, uint l, uint g) { return look(NONLINEAR, nibble(w, 64, l, g)); }
+    static float2 dm_h(bytes w, uint l) { return scale128_h(w, l); }
+    static half4  get_h(bytes w, uint l, uint g) { return look_h(NONLINEAR_H, nibble(w, 64, l, g)); } };
 struct B4M { enum { BYTES = 576,  HAS_MIN = 0 }; static float2 dm(bytes w, uint l) { return scale(w, l); }
-    static float4 get(bytes w, uint l, uint g) { return look(MINIFLOAT, nibble(w, 64, l, g)); } };
+    static float4 get(bytes w, uint l, uint g) { return look(MINIFLOAT, nibble(w, 64, l, g)); }
+    static float2 dm_h(bytes w, uint l) { return scale_h(w, l); }
+    static half4  get_h(bytes w, uint l, uint g) { return look_h(MINIFLOAT_H, nibble(w, 64, l, g)); } };
 struct B2  { enum { BYTES = 384,  HAS_MIN = 1 }; static float2 dm(bytes w, uint l) { return affine(w, l); }
-    static float4 get(bytes w, uint l, uint g) { return codes(pair(w, 128, l, g)); } };
+    static float4 get(bytes w, uint l, uint g) { return codes(pair(w, 128, l, g)); }
+    static float2 dm_h(bytes w, uint l) { return affine_h(w, l); }
+    static half4  get_h(bytes w, uint l, uint g) { return half4(as_type<uchar4>(pair(w, 128, l, g))); } };
 struct B3  { enum { BYTES = 448,  HAS_MIN = 0 }; static float2 dm(bytes w, uint l) { return scale(w, l); }
-    static float4 get(bytes w, uint l, uint g) { return below(pair(w, 64, l, g) | one(w, 320, l, g) << 2, 4); } };
+    static float4 get(bytes w, uint l, uint g) { return below(pair(w, 64, l, g) | one(w, 320, l, g) << 2, 4); }
+    static float2 dm_h(bytes w, uint l) { return scale_h(w, l); }
+    static half4  get_h(bytes w, uint l, uint g) { return half4(as_type<uchar4>(pair(w, 64, l, g) | one(w, 320, l, g) << 2)) - half4(4); } };
 struct B5  { enum { BYTES = 768,  HAS_MIN = 1 }; static float2 dm(bytes w, uint l) { return affine(w, l); }
-    static float4 get(bytes w, uint l, uint g) { return codes(nibble(w, 128, l, g) | one(w, 640, l, g) << 4); } };
+    static float4 get(bytes w, uint l, uint g) { return codes(nibble(w, 128, l, g) | one(w, 640, l, g) << 4); }
+    static float2 dm_h(bytes w, uint l) { return affine_h(w, l); }
+    static half4  get_h(bytes w, uint l, uint g) { return half4(as_type<uchar4>(nibble(w, 128, l, g) | one(w, 640, l, g) << 4)); } };
 struct B6  { enum { BYTES = 832,  HAS_MIN = 0 }; static float2 dm(bytes w, uint l) { return scale(w, l); }
-    static float4 get(bytes w, uint l, uint g) { return below(nibble(w, 64, l, g) | pair(w, 576, l, g) << 4, 32); } };
+    static float4 get(bytes w, uint l, uint g) { return below(nibble(w, 64, l, g) | pair(w, 576, l, g) << 4, 32); }
+    static float2 dm_h(bytes w, uint l) { return float2(((device const half *)w)[l] * 32.0f, 0); }
+    static half4  get_h(bytes w, uint l, uint g) { return (half4(as_type<uchar4>(nibble(w, 64, l, g) | pair(w, 576, l, g) << 4)) - half4(32)) * half(0.03125h); } };
 struct B16 { enum { BYTES = 2048, HAS_MIN = 0 }; static float2 dm(bytes, uint) { return float2(1, 0); }
-    static float4 get(bytes w, uint l, uint g) { return float4(((device const half4 *)w)[g * 32 + l]); } };
+    static float4 get(bytes w, uint l, uint g) { return float4(((device const half4 *)w)[g * 32 + l]); }
+    static float2 dm_h(bytes, uint) { return float2(1, 0); }
+    static half4  get_h(bytes w, uint l, uint g) { return ((device const half4 *)w)[g * 32 + l]; } };
+// Columns 0 to 23 are fp16 numbers below 2, but for 4 free bits in each, where the other columns are. See b12.c
+struct B12 { enum { BYTES = 1600, HAS_MIN = 0 }; static float2 dm(bytes w, uint l) { return float2(((device const half *)w)[l], 0); }
+    static uint2 at(bytes w, uint l, uint g) { return ((device const uint2 *)(w + 64))[g * 32 + l]; }
+    static half4 used(uint2 a) { return as_type<half4>(a & 0xbff8bff8u); }
+    static half4 gathered(uint2 a, uint2 b, uint2 c) {
+        uint2 low = (((c & 0x70007u) << 3 | (b & 0x70007u)) << 3 | (a & 0x70007u)) << 3;
+        return as_type<half4>(low | (a & 0x40004000u) << 1 | ((c & 0x40004000u) >> 1 | (b & 0x40004000u)) >> 1); }
+    static half4 get_h(bytes w, uint l, uint g) {
+        return g < 6 ? used(at(w, l, g)) : gathered(at(w, l, g * 3 - 18), at(w, l, g * 3 - 17), at(w, l, g * 3 - 16)); }
+    static float4 get(bytes w, uint l, uint g) { return float4(get_h(w, l, g)); }
+    static float2 dm_h(bytes w, uint l) { return dm(w, l); } };
 struct VQ2 { enum { BYTES = 320,  HAS_MIN = 0 }; static float2 dm(bytes w, uint l) { return scale(w, l); }
     static float4 get(bytes w, uint l, uint g) {
         uint q = word(w, 64 + ((g >> 1) & 1) * 128, l);
@@ -357,7 +432,97 @@ inline float vq3_dot32_tg(bytes w, uint l, device const half4 *h, threadgroup co
     return ps * d;
 }
 
-#define TILE_FORMATS(X) X(36, B4) X(37, B8) X(38, B4A) X(40, B2) X(41, B3) X(42, B4I) X(43, B4M) X(44, B5) X(45, B6) X(46, B16)
+#define TILE_FORMATS(X) X(36, B4) X(37, B8) X(38, B4A) X(40, B2) X(41, B3) X(42, B4I) X(43, B4M) X(44, B5) X(45, B6) X(46, B16) X(56, B12)
+
+// ---- .bare v3 32x128 Superblock tiles (B4S = 52, B4AS = 53, VQ2S = 54, VQ3S = 55)
+// Native half4 unpack & 5-instruction simd_shuffle_xor WHT-32 for Hadamard-rotated VQ2S/VQ3S!
+struct B4S {
+    enum { BYTES = 2112, HAS_MIN = 0, IS_WHT = 0 };
+    static float2 dm(bytes wsb, uint l) { return float2(((device const half *)wsb)[l], 0); }
+    static half4 get_h(bytes wsb, uint j, uint l, uint g) {
+        return half4(as_type<uchar4>(nibble(wsb + 64 + j * 512, 0, l, g) ^ 0x08080808u)) - half4(8);
+    }
+    static float4 get(bytes wsb, uint j, uint l, uint g) { return float4(get_h(wsb, j, l, g)); }
+};
+struct B4AS {
+    enum { BYTES = 2176, HAS_MIN = 1, IS_WHT = 0 };
+    static float2 dm(bytes wsb, uint l) { return float2(((device const half *)wsb)[l], ((device const half *)wsb)[32 + l]); }
+    static half4 get_h(bytes wsb, uint j, uint l, uint g) {
+        return half4(as_type<uchar4>(nibble(wsb + 128 + j * 512, 0, l, g)));
+    }
+    static float4 get(bytes wsb, uint j, uint l, uint g) { return float4(get_h(wsb, j, l, g)); }
+};
+struct VQ2S {
+    enum { BYTES = 1088, HAS_MIN = 0, IS_WHT = 1 };
+    static float2 dm(bytes wsb, uint l) { return float2(((device const half *)wsb)[l], 0); }
+    static float4 get(bytes wsb, uint j, uint l, uint g) {
+        bytes qb = wsb + 64 + j * 256;
+        uint q = word(qb, ((g >> 1) & 1) * 128, l);
+        uint sh = (g & 1) * 16 + (g & 4);
+        return float4(half4(VQ2_CB_H[(q >> sh) & 15u], VQ2_CB_H[(q >> (sh + 8)) & 15u]));
+    }
+};
+struct VQ3S {
+    enum { BYTES = 1600, HAS_MIN = 0, IS_WHT = 1 };
+    static float2 dm(bytes wsb, uint l) { return float2(((device const half *)wsb)[l], 0); }
+    static float4 get(bytes wsb, uint j, uint l, uint g) {
+        bytes qb = wsb + 64 + j * 384;
+        uint q = word(qb, ((g >> 1) & 1) * 128, l);
+        uint qh = word(qb, 256, l);
+        uint sh = (g & 1) * 16 + (g & 4);
+        uint hsh = (g & 1) * 16 + ((g >> 1) & 1) * 4 + ((g >> 2) & 1) * 2;
+        uint i0 = ((q >> sh) & 15u) | (((qh >> hsh) & 3u) << 4);
+        uint i1 = ((q >> (sh + 8)) & 15u) | (((qh >> (hsh + 8)) & 3u) << 4);
+        return float4(half4(VQ3_CB_H[i0], VQ3_CB_H[i1]));
+    }
+};
+
+// Local 16-point WHT + 1-step cross-lane simd_shuffle_xor(1) -> exact orthonormal WHT-32 across (side=0, side=1)
+inline void wht32_pair(thread float4 &v0, thread float4 &v1, thread float4 &v2, thread float4 &v3, uint side) {
+    float4 a0 = v0 + v2, a2 = v0 - v2, a1 = v1 + v3, a3 = v1 - v3;
+    float4 b0 = a0 + a1, b1 = a0 - a1, b2 = a2 + a3, b3 = a2 - a3;
+    #define WHT4(v) { float4 _c = float4((v).xy + (v).zw, (v).xy - (v).zw); (v) = float4(_c.x + _c.y, _c.x - _c.y, _c.z + _c.w, _c.z - _c.w); }
+    WHT4(b0); WHT4(b1); WHT4(b2); WHT4(b3);
+    #undef WHT4
+    float4 o0 = simd_shuffle_xor(b0, 1), o1 = simd_shuffle_xor(b1, 1);
+    float4 o2 = simd_shuffle_xor(b2, 1), o3 = simd_shuffle_xor(b3, 1);
+    constexpr float inv = 0.17677669529663688f;
+    v0 = (side ? (o0 - b0) : (o0 + b0)) * inv;
+    v1 = (side ? (o1 - b1) : (o1 + b1)) * inv;
+    v2 = (side ? (o2 - b2) : (o2 + b2)) * inv;
+    v3 = (side ? (o3 - b3) : (o3 + b3)) * inv;
+}
+
+inline float vq2s_sub_dot32_tg(bytes qb, uint l, threadgroup const float4 *h, threadgroup const half2 *cb) {
+    uint q0 = ((device const uint *)(qb +   0))[l];
+    uint q1 = ((device const uint *)(qb + 128))[l];
+    return dot(float4(half4(cb[(q0 >>  0) & 15u], cb[(q0 >>  8) & 15u])), h[0])
+         + dot(float4(half4(cb[(q0 >> 16) & 15u], cb[(q0 >> 24) & 15u])), h[1])
+         + dot(float4(half4(cb[(q1 >>  0) & 15u], cb[(q1 >>  8) & 15u])), h[2])
+         + dot(float4(half4(cb[(q1 >> 16) & 15u], cb[(q1 >> 24) & 15u])), h[3])
+         + dot(float4(half4(cb[(q0 >>  4) & 15u], cb[(q0 >> 12) & 15u])), h[4])
+         + dot(float4(half4(cb[(q0 >> 20) & 15u], cb[(q0 >> 28) & 15u])), h[5])
+         + dot(float4(half4(cb[(q1 >>  4) & 15u], cb[(q1 >> 12) & 15u])), h[6])
+         + dot(float4(half4(cb[(q1 >> 20) & 15u], cb[(q1 >> 28) & 15u])), h[7]);
+}
+
+inline float vq3s_sub_dot32_tg(bytes qb, uint l, threadgroup const float4 *h, threadgroup const half2 *cb) {
+    uint q0 = ((device const uint *)(qb +   0))[l];
+    uint q1 = ((device const uint *)(qb + 128))[l];
+    uint qh = ((device const uint *)(qb + 256))[l];
+    uchar4 i0 = as_type<uchar4>((q0 & 0x0f0f0f0fu) | ((qh << 4) & 0x30303030u));
+    uchar4 i2 = as_type<uchar4>(((q0 >> 4) & 0x0f0f0f0fu) | ((qh << 2) & 0x30303030u));
+    uchar4 i1 = as_type<uchar4>((q1 & 0x0f0f0f0fu) | (qh & 0x30303030u));
+    uchar4 i3 = as_type<uchar4>(((q1 >> 4) & 0x0f0f0f0fu) | ((qh >> 2) & 0x30303030u));
+    return dot(float4(half4(cb[i0.x], cb[i0.y])), h[0])
+         + dot(float4(half4(cb[i0.z], cb[i0.w])), h[1])
+         + dot(float4(half4(cb[i1.x], cb[i1.y])), h[2])
+         + dot(float4(half4(cb[i1.z], cb[i1.w])), h[3])
+         + dot(float4(half4(cb[i2.x], cb[i2.y])), h[4])
+         + dot(float4(half4(cb[i2.z], cb[i2.w])), h[5])
+         + dot(float4(half4(cb[i3.x], cb[i3.y])), h[6])
+         + dot(float4(half4(cb[i3.z], cb[i3.w])), h[7]);
+}
 
 // Row l of a tile times 32 values, x(g) = values 4 g to 4 g + 3
 template <typename T, typename X> inline float dot32(bytes w, uint l, X x) {
@@ -368,5 +533,16 @@ template <typename T, typename X> inline float dot32(bytes w, uint l, X x) {
         if (T::HAS_MIN) sum += dot(v, 1);
     }
     float2 dm = T::dm(w, l);
+    return T::HAS_MIN ? (s * dm.x + sum * dm.y) : (s * dm.x);
+}
+// Exact-integer half4 weight unpack + Apple M3 native f32 += f16 * f16 FMA (zero /127 rounding, full FP32 accuracy!)
+template <typename T> inline float dot32_h(bytes w, uint l, device const half4 *h) {
+    float s = 0, sum = 0;
+    UNROLL for (uint g = 0; g < 8; g++) {
+        float4 v = float4(h[g]);
+        s += dot(float4(T::get_h(w, l, g)), v);
+        if (T::HAS_MIN) sum += dot(v, 1);
+    }
+    float2 dm = T::dm_h(w, l);
     return T::HAS_MIN ? (s * dm.x + sum * dm.y) : (s * dm.x);
 }

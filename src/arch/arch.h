@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Architectures beyond the fast path of forward.S: each one is a load function and a pass written with the stages below.
 // Every thread runs the whole pass. What is outside a_for and the products must be pure control flow, the same in all
 // threads: helpers on the efficiency cores run it too, never get a job from a_for, and only compute rows of products.
@@ -5,6 +9,8 @@
 #include "model.h"
 #include "gfile.h"
 #include "gguf.h"
+#include "mtp.h"
+#include <stddef.h>
 
 typedef struct { const uint8_t *w; int64_t type, cols, rows, rb; } mat;     // in place in the file; w NULL: absent
 typedef struct { const char *key; uint64_t len; uint32_t type; const uint8_t *at; } ameta;
@@ -14,6 +20,7 @@ typedef struct actx {                       // one per thread
     engine *e;
     arch *a;
     int64_t tid, n, pos;                    // thread, tokens of this pass, position of the first
+    int64_t want;                           // WANT_*. Not e->want: past the last barrier, that may be the next pass's already
     int64_t *stage;                         // counter of the current stage
     float *scratch;                         // of this thread: a->scratch floats
 } actx;
@@ -46,7 +53,13 @@ struct arch {
     float squash[3];                        // logits s0 * sigmoid((logit + s1) / s2) unless s0 is 0
     float *x;                               // [batch][n_embd]
     int64_t batch;                          // most tokens of a pass: MAX_BATCH, or a multiple when load says so and the pass cuts them itself
+    amtp mtp;                               // a head that guesses the token after the next one: mtp.h
 };
+_Static_assert(offsetof(arch, n_ctx) == A_N_CTX && offsetof(arch, next) == A_NEXT && offsetof(arch, mtp) == A_MTP, "mtp.h");
+_Static_assert(offsetof(amtp, guess) == MT_GUESS && offsetof(amtp, row) == MT_ROW && offsetof(amtp, done) == MT_DONE && offsetof(amtp, n) == MT_N
+               && offsetof(amtp, text) == MT_TEXT && offsetof(amtp, spent) == MT_SPENT && offsetof(amtp, left) == MT_LEFT
+               && offsetof(amtp, sure) == MT_SURE && offsetof(amtp, idea) == MT_IDEA && offsetof(amtp, pair) == MT_PAIR && offsetof(amtp, pass) == MT_PASS
+               && offsetof(amtp, asked) == MT_ASKED && offsetof(amtp, held) == MT_HELD && offsetof(amtp, rate) == MT_RATE, "mtp.h");
 
 void a_meta(arch *a);                                                       // reads the metadata of a->f: arch_load has done it
 
@@ -84,6 +97,8 @@ void a_prep_after(actx *c, ajob first, void *arg, const float *src, int64_t stri
                                                                             // first(c, t, arg) makes row t: one stage for both
 void a_mulp(actx *c, const mat *w, float *dst, int64_t stride);             // dst[t] = W * packed[t]. NO barrier
 void a_mulp_n(actx *c, int64_t n, const mat *w, float *dst, int64_t stride);
+void a_mulp_of(actx *c, int64_t t, const mat *w, float *dst);               // dst = W * packed[t], of FEW_TOKENS at most. NO barrier
+static inline const engine *a_engine(const actx *c, int64_t t) { return t ? c->e->few + t - 1 : c->e; }     // where packed[t] of a few is
 void a_mul(actx *c, const mat *w, const float *src, int64_t s, float *dst, int64_t d);      // prep + product + barrier
 void a_ahead(actx *c, const mat *w);                                        // next matrix: fetched by waiting threads
 void a_output(actx *c);                                                     // last norm, logits or screen, from a->x
@@ -116,15 +131,34 @@ typedef struct { int32_t type; float factor; int64_t orig_ctx; float beta_fast, 
 rope_scale a_rope_scale(const arch *a);
 float *a_rope(const arch *a, int64_t rot, float base, const float *freqs, const rope_scale *s);     // [n_ctx][rot]
 
-// ---- activations and small kernels that several architectures share: ops.c
+// ---- activations and small kernels that several architectures share: ops.c, vec.S
 enum { A_SILU, A_GELU, A_GELU_ERF, A_RELU, A_RELU2, A_SIGMOID, A_TANH, A_SOFTPLUS };
 void a_act(int32_t act, float *x, size_t n);
+void k_silu(float *x, size_t n); void k_gelu(float *x, size_t n); void k_gelu_erf(float *x, size_t n); void k_relu(float *x, size_t n);
+void k_relu2(float *x, size_t n); void k_sigmoid(float *x, size_t n); void k_tanh(float *x, size_t n); void k_softplus(float *x, size_t n);
+void k_silu_mul(float *u, const float *g, size_t n);                       // u *= silu(g), whole vectors: rows end at a multiple of 4
+void k_gelu_mul(float *u, const float *g, size_t n);
+void k_relu_mul(float *u, const float *g, size_t n);
+void k_silu_mul_clamped(float *u, const float *g, size_t n, const float p[5]);             // gates.S: limits before and after, and of u
+void k_at_most(float *x, size_t n, float most);
+void k_lerp(float *y, const float *a, const float *x, const float *f, size_t n);           // y = x + (a - x) f
 void k_layernorm(float *dst, const float *src, const float *w, const float *b, size_t n, float eps);
 float k_dotf(const float *a, const float *b, size_t n);
 void k_axpy(float *y, const float *x, size_t n, float s);
 void k_mulv(float *x, const float *y, size_t n);
+// n a multiple of 16 from here on. The first three return the sum of squares of what they write.
+float k_axpy_squares(float *y, const float *x, size_t n, float s);         // y += s x
+float k_mulv_squares(float *x, const float *y, size_t n);                  // x *= y
+float k_blend_squares(float *x, const float *y, size_t n, const float *a, const float *b, float s);    // x = a x + b s y
+void k_mul_scale(float *dst, const float *x, const float *y, size_t n, float s);                       // dst = s x y
+void k_mix_rows(float *out, const float *x, int64_t stride, const float *w, int64_t rows, int64_t n);  // sum of w[r] x[r], rows stride floats apart
 void k_attend(const __fp16 *q, const __fp16 *k, const __fp16 *v, float *out, int64_t share, int64_t hk, int64_t hv, int64_t len,
               int64_t first, int64_t ring, float scale, float cap, const float *sink);
+void k_scores(float *x, const __fp16 *q, const __fp16 *k, int64_t n, int64_t h, int64_t ahead);       // attend.S: the parts of it
+float k_weights(__fp16 *w, const float *x, int64_t n, float *state, float scale);
+void k_mix_tile(float *o, const __fp16 *v, const __fp16 *w, int64_t n, int64_t h, float keep);
+void k_attend_run(const __fp16 *q, const __fp16 *k, const __fp16 *v, float *out, int64_t share, int64_t hk, int64_t hv, int64_t n, float scale,
+                  const float *sink);       // one run, without a cap or anything to add
 void k_rows(const mat *w, const float *x, float *y, float *tmp);            // y = W x within a job, for small matrices; tmp: 3 * cols + 64 floats
 void k_attend_runs(const __fp16 *q, const __fp16 *k, const __fp16 *v, float *out, int64_t share, int64_t hk, int64_t hv,
                    const arun *run, int64_t runs, float scale, float cap, const float *sink, const float *near, int64_t ns, int64_t extent);
@@ -139,4 +173,9 @@ const archdef *arch_choose(const char *name, int moe, const gfile *f, int64_t n_
 void arch_load(engine *e, tokenizer *t, const gfile *f, const archdef *d, int64_t n_ctx, int64_t n_threads);
 double arch_step_bytes(const arch *a);
 void arch_seek(engine *e, int64_t n, int64_t pos);
+// The logits after one token, like model_forward for a single token with WANT_TOP, in any loop that generates text. With a head that
+// guesses, a pass also computes the token that is most likely to come next; when the next call asks for that one, only its output is
+// missing. The logits are the same to the last bit, whatever was guessed.
+void arch_step(engine *e, int32_t token, int64_t pos);
+void arch_guesses(const engine *e, const char *dim, const char *reset);     // a line about them on stderr, for -vv
 extern const archdef arch_dense, arch_moe, arch_hybrid, arch_rwkv, arch_zaya, arch_raon, arch_mla, arch_hyper, arch_decide;

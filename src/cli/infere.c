@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // bare infere: loads a model, reads the prompt and generates.
 #include "cli.h"
 #include "arch.h"
@@ -84,7 +88,7 @@ static double mat_decode_bytes(int type, int64_t rows, int64_t cols, int use_w4,
     return bytes;
 }
 
-static double decode_bytes_per_step(const engine *e, int64_t avg_pos) {
+double cli_step_bytes(const engine *e, int64_t avg_pos) {
     const model *m = (const model *)e->arch;
     int use_w4 = (e->layers4 != NULL && opt.fast);
     if (m->ext) return arch_step_bytes(m->ext);
@@ -154,8 +158,9 @@ static void print_stats(const engine *e, double wall_s, double cpu_s, double gpu
         if (read) fprintf(stderr, "%s[experts| %.0f %% of the choices were in memory | prompt: %.1f GB read, %.1f s of waiting | then per token %.0f MB, %.0f ms]%s\n",
                           D, share * 100, (double)prompt_disk.read * 1e-9, prompt_disk.wait,
                           (double)(read - prompt_disk.read) * 1e-6 / per, (wait - prompt_disk.wait) * 1e3 / per, R);
+        arch_guesses(e, D, R);
     }
-    double b_step = decode_bytes_per_step(e, avg_pos);
+    double b_step = cli_step_bytes(e, avg_pos);
     fmt_dec_bytes(b_step, s_tok, sizeof s_tok);
     double bw_gbs = (wall_s > 0.0 && steps > 0) ? (b_step * (double)steps) / wall_s / 1e9 : 0.0;
     int64_t ncpu = total_cpu_cores();
@@ -206,18 +211,21 @@ static void prefill(engine *e, const int32_t *tokens, int64_t n, int64_t pos) {
 }
 
 static void step(engine *e, int32_t token, int64_t pos) {
-    if (!gpu) { model_forward(e, &token, 1, pos, WANT_TOP); return; }
-    if (model_direct(e)) { gpu_forward(e, &token, 1, pos, WANT_DIRECT); return; }
-    int probe = !gpu_only && e->layers4 && --until_probe == 0, side = probe ? !metal : metal;
+    if (!gpu) { arch_step(e, token, pos); return; }
+    int direct = model_direct(e);
+    int probe = !gpu_only && --until_probe == 0;
+    int side = probe ? !metal : metal;
     double t0 = cli_now();
-    if (side) gpu_forward(e, &token, 1, pos, WANT_TOP);
-    else model_forward(e, &token, 1, pos, WANT_TOP);
+    if (side) gpu_forward(e, &token, 1, pos, direct ? WANT_DIRECT : WANT_TOP);
+    else      model_forward(e, &token, 1, pos, direct ? WANT_ALL : WANT_TOP);
     double t = cli_now() - t0;
     if (!probe) { cost[side] = cost[side] ? 0.8 * cost[side] + 0.2 * t : t; return; }
-    double ratio = t / cost[metal];
+    int first = (cost[side] == 0.0);
+    double ratio = cost[metal] > 0.0 ? t / cost[metal] : 1.0;
     cost[side] = t;
-    if (ratio < 1) metal = side;
-    until_probe = ratio < 2 ? 32 : ratio < 32 ? (int)(16 * ratio) : 512;
+    if (ratio < 1.0) metal = side;
+    if (first && ratio >= 1.0 && ratio < 1.35) until_probe = 4; // re-probe warm after initial soft page faults
+    else until_probe = ratio < 1.5 ? 24 : ratio < 32.0 ? (int)(16.0 * ratio) : 512;
 }
 
 static int by_value(const void *a, const void *b) { double d = *(const double *)a - *(const double *)b; return (d > 0) - (d < 0); }
@@ -231,11 +239,12 @@ static void bench(engine *e) {
     double t[RUNS];
     for (int i = 0; i < 512; i++) tokens[i] = (int32_t)(1000 + i * 37);
     prefill(e, tokens, 512, 0);
+    int show_stats = opt.verbose >= 2;
     for (int s = 0; s < 4; s++) {
         int runs = 0;
         if (sizes[s] == 1) step(e, tokens[0], 0);
         double cpu0 = 0.0, wall_sum = 0.0;
-        if (opt.stats && sizes[s] == 1) {
+        if (show_stats && sizes[s] == 1) {
             if (gpu) model_gpu_stats_reset();
             cpu0 = cpu_time_now();
         }
@@ -246,13 +255,16 @@ static void bench(engine *e) {
             t[runs] = cli_now() - t0;
             wall_sum += t[runs];
         }
-        double cpu1 = (opt.stats && sizes[s] == 1) ? cpu_time_now() : 0.0;
+        double cpu1 = (show_stats && sizes[s] == 1) ? cpu_time_now() : 0.0;
         double gbusy = 0.0;
-        if (opt.stats && sizes[s] == 1 && gpu) model_gpu_stats_read(&gbusy, NULL);
+        if (show_stats && sizes[s] == 1 && gpu) model_gpu_stats_read(&gbusy, NULL);
         double p10 = quantile(t, runs, 0.1), median = quantile(t, runs, 0.5);
         if (s) printf("prompt %4d tokens ", sizes[s]); else printf("generation         ");
-        printf(" %7.1f tok/s median  %7.1f p10  (%d runs)\n", sizes[s] / median, sizes[s] / p10, runs);
-        if (opt.stats && sizes[s] == 1)
+        if (s && opt.verbose >= 1)
+            printf(" %7.1f tok/s median  %7.1f p10  (%d runs, TTFT %.0f ms)\n", sizes[s] / median, sizes[s] / p10, runs, median * 1e3);
+        else
+            printf(" %7.1f tok/s median  %7.1f p10  (%d runs)\n", sizes[s] / median, sizes[s] / p10, runs);
+        if (show_stats && sizes[s] == 1)
             print_stats(e, wall_sum, cpu1 - cpu0, gbusy, runs, runs / 2, 0);
     }
 }
@@ -289,6 +301,25 @@ int cmd_infere(int n_args, char **arg) {
     const char *path = arg[0], *prompt = n_args > 1 ? arg[1] : NULL;
     int cpu = opt.side == SIDE_CPU;
     gpu_only = opt.side == SIDE_GPU;
+    if (prompt && !strcmp(prompt, "-")) {
+        if (opt.file) cli_wrong(self, "the prompt comes from '-' or from --file, not both");
+        opt.file = "-"; prompt = NULL;
+    }
+    if (opt.file) {                         // without the line ends at its end, as "$(cat FILE)"; behind the prompt when there is one
+        size_t got, ask = prompt ? strlen(prompt) : 0;
+        char *text = cli_read_all(opt.file, &got);
+        if (memchr(text, 0, got)) bare_die("%s is not a text", strcmp(opt.file, "-") ? opt.file : "the input");
+        while (got && (text[got - 1] == '\n' || text[got - 1] == '\r')) text[--got] = 0;
+        if (!got) bare_die("%s is empty", strcmp(opt.file, "-") ? opt.file : "the input");
+        if (ask) {
+            char *both = malloc(ask + got + 3);
+            if (!both) bare_fail("out of memory", 0, 0);
+            memcpy(both, prompt, ask); memcpy(both + ask, "\n\n", 2); memcpy(both + ask + 2, text, got + 1);
+            free(text);
+            text = both;
+        }
+        prompt = text;
+    }
     if (!prompt && !opt.bench) cli_wrong(self, "infere requires a prompt (or use --bench)");
     if (prompt && opt.bench) cli_wrong(self, "--bench takes no prompt");
     if (opt.raw && opt.jinja) cli_wrong(self, "--raw and --jinja cannot be used together");
@@ -296,36 +327,34 @@ int cmd_infere(int n_args, char **arg) {
     size_t stop_lens[MAX_STOPS], max_stop = 0;
     for (int i = 0; i < opt.n_stops; i++) if ((stop_lens[i] = strlen(opt.stops[i])) > max_stop) max_stop = stop_lens[i];
     int64_t n_ctx = opt.context, threads = opt.threads ? opt.threads : cli_cores(0);
-    int32_t i8mm = 0; size_t size = sizeof i8mm;
-    if (sysctlbyname("hw.optional.arm.FEAT_I8MM", &i8mm, &size, NULL, 0) || !i8mm) bare_fail("this CPU lacks i8mm (Apple M2 or later is required)", 0, 0);
+    if (!cli_cpu_ok()) bare_fail(CPU_NOT_OK, 0, 0);
 
     static engine e; static tokenizer t;
     int req_bp4 = parse_bp4_mode(self, opt.bp4_mode);
     int want_spec = opt.spec || opt.draft_model != NULL;
-    int show_stats = opt.stats || opt.verbose >= 2;
+    int show_stats = opt.verbose >= 2;
     bare_log(1, "loading %s (ctx %lld, threads %lld, side %s)", path, n_ctx, threads, cpu ? "cpu" : gpu_only ? "gpu" : "gcpu");
     double t0 = cli_now();
     cli_load_start(cpu, want_spec);
     model_no_fetch = 0;
-    model_cpu = cpu && !want_spec;
-    model_background = !cpu && !opt.spec && !opt.draft_model && !opt.bench;      // the GPU leaves the processor free meanwhile
+    model_cpu = cpu;
+    model_gpu_only = opt.side == SIDE_GPU;
+    model_background = !opt.spec && !opt.draft_model && !opt.bench;
     model_memory = (int64_t)((double)opt.memory * 1e9);
+    model_mtp = opt.mtp && !opt.bench && !want_spec;
     model_load(&e, &t, path, n_ctx, threads, opt.fast);
     cli_load_stage(0.25);
     model *m = (model *)e.arch;
     pthread_t words;                            // the GPU setup and the tokenizer take 50 ms each
     int beside = !opt.bench && !pthread_create(&words, NULL, init_tokenizer, &t);
-    gpu = !cpu && model_gpu_init(&e);
+    gpu = cli_backend(&e);
     cli_load_stage(want_spec ? 0.45 : 0.65);
-    if (gpu) model_gpu_set_hybrid(!gpu_only);
-    if (gpu && show_stats) model_gpu_stats_enable(1);
-    if (!cpu && !gpu && a_moe_with_gpu) bare_warn("GPU handles prompt experts, CPU runs the rest");
-    else if (!cpu && !gpu) {
-        const char *lacks = model_gpu_lacks(&e);
-        if (lacks) bare_warn("%s run on the CPU", lacks);
-        else bare_warn("Metal is unavailable, running on the CPU");
+    if (!gpu) {
+        bare_fetch_wait();
+        if (e.screen) screen_urgent = 1;
+        model_screen_wait(&e);
+        model_cpu_init(&e);
     }
-    if (!gpu) bare_fetch_wait(), model_screen_wait(&e), model_cpu_init(&e);
     cli_load_stage(want_spec ? 0.50 : 0.80);
     if (opt.bench) { if (!gpu) model_amx_init(&e); cli_load_stop(); bench(&e); return 0; }
     if (beside) pthread_join(words, NULL); else tokenizer_init(&t);
@@ -354,12 +383,14 @@ int cmd_infere(int n_args, char **arg) {
     int64_t n = 0;
     char *rendered = NULL;
     int show_prompt = opt.show_prompt || opt.verbose >= 3;
+    double t_tok0 = cli_now();
     if (opt.raw) {
         if (m->add_bos && t.bos > 0) tokens[n++] = t.bos;
         n += tokenize(&t, prompt, len, tokens + n);
     } else {
         n = model_chat_ex(m, &t, opt.system, prompt, len, opt.think, opt.jinja, show_prompt ? &rendered : NULL, tokens, tok_cap);
     }
+    double t_tok = cli_now() - t_tok0;
     if (!n) bare_fail("empty prompt", 0, 0);
     if (n >= n_ctx) bare_fail("the prompt has %lld tokens, the context is %lld", n, n_ctx);
 
@@ -384,7 +415,7 @@ int cmd_infere(int n_args, char **arg) {
     }
 
     t0 = cli_now();
-    if (!gpu && n > MAX_BATCH) model_amx_init(&e);
+    if (!gpu) model_amx_init(&e);
     spec_ctx *sc = (opt.spec || opt.draft_model) ? spec_init_ex(&e, gpu, (int)opt.draft, (int)opt.spec_topm, opt.draft_model) : NULL;
     cli_load_stage(0.95);
     // Progressive Split-Bitplane BP4 modes (--bp4 3/mix/mix2/2 or --fast on BP4):
@@ -425,7 +456,7 @@ int cmd_infere(int n_args, char **arg) {
     bare_log(1, "model %s: %lld layers, embd %lld, vocab %lld, weights %s, backend %s (load %.0f ms)",
              m->arch_name, e.n_layer, e.n_embd, e.n_vocab,
              e.n_layer > 0 ? cli_type(m->layers[0].types[MB_GATE]) : "?",
-             !gpu ? "CPU NEON + AMX" : gpu_only ? "Metal GPU" : "Metal GPU + AMX", loaded * 1e3);
+             cli_backend_name(gpu), loaded * 1e3);
     bare_log(2, "sampling: temp=%.2f top_p=%.2f top_k=%d min_p=%.2f presence=%.2f repeat=%.2f freq=%.2f max_tokens=%lld",
              how.temp, how.top_p, how.top_k, how.min_p, how.presence, how.repeat_penalty, how.freq_penalty, opt.tokens);
     bare_log(2, "head: %s | prompt: %lld tokens (%s)",
@@ -435,6 +466,7 @@ int cmd_infere(int n_args, char **arg) {
     double cpu_pre0 = show_stats ? cpu_time_now() : 0.0;
     if (show_stats && gpu) model_gpu_stats_reset();
     t0 = cli_now();
+    double t_pre0 = t0;
     prefill(&e, tokens, n, 0);
     if (sc) spec_calibrate(sc, tokens, n);
     double t_prefill = cli_now() - t0;
@@ -494,14 +526,19 @@ int cmd_infere(int n_args, char **arg) {
     double cpu_dec0 = show_stats ? cpu_time_now() : 0.0;
     if (show_stats && gpu) model_gpu_stats_reset();
     t0 = cli_now();
+    double t_first = 0.0;
     if (!sc) {
         for (int64_t pos = n;; pos++) {
             if (use_pen) bare_penalties(&e, &how, hist, n_hist, pen_mark, (uint32_t)(made + 1));
             int32_t id = bare_sample(&e, &how, seen, n_seen, next_rand());
-            if (stop[id]) break;
+            if (stop[id]) {
+                if (t_first == 0.0) t_first = cli_now();
+                break;
+            }
             if (!used[id]) used[id] = 1, seen[n_seen++] = id;
             if (n_hist < n_ctx + 16) hist[n_hist++] = id;
             EMIT_TOKEN(id, done_gen);
+            if (made == 0) t_first = cli_now();
             if (++made == opt.tokens || pos == n_ctx) break;
             step(&e, id, pos);
         }
@@ -514,6 +551,7 @@ int cmd_infere(int n_args, char **arg) {
             if (!used[cur]) used[cur] = 1, seen[n_seen++] = cur;
             if (n_hist < n_ctx + 16) hist[n_hist++] = cur;
             EMIT_TOKEN(cur, done_gen);
+            t_first = cli_now();
             made++;
             for (int64_t pos = n; made < opt.tokens && pos < n_ctx; ) {
                 int32_t batch_out[SPEC_DRAFT_MAX + 1];
@@ -531,42 +569,53 @@ int cmd_infere(int n_args, char **arg) {
                 cur = batch_out[got - 1];
                 pos += got;
             }
+        } else {
+            t_first = cli_now();
         }
     }
 done_gen:
     #undef EMIT_TOKEN
+    if (t_first == 0.0) t_first = cli_now();
     if (plen > 0) { fwrite(pend, 1, plen, stdout); fflush(stdout); }
     double t_decode = cli_now() - t0;
+    double t_ttft = t_tok + (t_first - t_pre0);
     double cpu_dec_s = show_stats ? (cpu_time_now() - cpu_dec0) : 0.0;
     double gpu_dec_s = 0.0;
     if (show_stats && gpu) model_gpu_stats_read(&gpu_dec_s, NULL); else if (a_moe_with_gpu) gpu_dec_s = gx_busy() - gpu_pre_s;
     int has_spec = (sc != NULL);
     const char *D = bare_ansi_dim(stderr), *R = bare_ansi_reset(stderr);
+    char ttft_buf[64] = "";
+    if (opt.verbose >= 1) {
+        if (opt.warmup)
+            snprintf(ttft_buf, sizeof ttft_buf, " | TTFT %.0f ms", t_ttft * 1e3);
+        else
+            snprintf(ttft_buf, sizeof ttft_buf, " | TTFT %.0f ms (%.0f ms with load)", t_ttft * 1e3, (loaded + t_ttft) * 1e3);
+    }
     if (sc) {
         double pack_ms = 0, draft_ms = 0, verify_ms = 0;
         int64_t dr = 0, acc = 0, ver = 0, em = 0;
         spec_stats(sc, &pack_ms, &dr, &acc, &ver, &em, &draft_ms, &verify_ms);
         if (opt.warmup)
-            fprintf(stderr, "\n\n%s[%s | spec %s | load %.0f ms (pack %.0f ms) | warmup %.0f ms | prompt %lld tokens, %.0f tok/s | "
+            fprintf(stderr, "\n\n%s[%s | spec %s | load %.0f ms (pack %.0f ms) | warmup %.0f ms | prompt %lld tokens, %.0f tok/s%s | "
                     "generated %lld tokens, %.1f tok/s | accept %lld/%lld (%.1f%%), %.2f tok/step (draft %.0f ms, verify %.0f ms)]%s\n",
-                    D, m->arch_name, spec_mode_name(sc), loaded * 1e3, pack_ms, t_warm * 1e3, n, (double)n / t_prefill, made,
+                    D, m->arch_name, spec_mode_name(sc), loaded * 1e3, pack_ms, t_warm * 1e3, n, (double)n / t_prefill, ttft_buf, made,
                     made > 1 ? (double)(made - 1) / t_decode : 0.0,
                     acc, dr, dr > 0 ? 100.0 * (double)acc / (double)dr : 0.0,
                     ver > 0 ? (double)em / (double)ver : 0.0, draft_ms, verify_ms, R);
         else
-            fprintf(stderr, "\n\n%s[%s | spec %s | load %.0f ms (pack %.0f ms) | prompt %lld tokens, %.0f tok/s | "
+            fprintf(stderr, "\n\n%s[%s | spec %s | load %.0f ms (pack %.0f ms) | prompt %lld tokens, %.0f tok/s%s | "
                     "generated %lld tokens, %.1f tok/s | accept %lld/%lld (%.1f%%), %.2f tok/step (draft %.0f ms, verify %.0f ms)]%s\n",
-                    D, m->arch_name, spec_mode_name(sc), loaded * 1e3, pack_ms, n, (double)n / t_prefill, made,
+                    D, m->arch_name, spec_mode_name(sc), loaded * 1e3, pack_ms, n, (double)n / t_prefill, ttft_buf, made,
                     made > 1 ? (double)(made - 1) / t_decode : 0.0,
                     acc, dr, dr > 0 ? 100.0 * (double)acc / (double)dr : 0.0,
                     ver > 0 ? (double)em / (double)ver : 0.0, draft_ms, verify_ms, R);
         spec_free(sc);
     } else if (opt.warmup) {
-        fprintf(stderr, "\n\n%s[%s | load %.0f ms | warmup %.0f ms | prompt %lld tokens, %.0f tok/s | generated %lld tokens, %.1f tok/s]%s\n",
-                D, m->arch_name, loaded * 1e3, t_warm * 1e3, n, (double)n / t_prefill, made, made > 1 ? (double)(made - 1) / t_decode : 0.0, R);
+        fprintf(stderr, "\n\n%s[%s | load %.0f ms | warmup %.0f ms | prompt %lld tokens, %.0f tok/s%s | generated %lld tokens, %.1f tok/s]%s\n",
+                D, m->arch_name, loaded * 1e3, t_warm * 1e3, n, (double)n / t_prefill, ttft_buf, made, made > 1 ? (double)(made - 1) / t_decode : 0.0, R);
     } else {
-        fprintf(stderr, "\n\n%s[%s | load %.0f ms | prompt %lld tokens, %.0f tok/s | generated %lld tokens, %.1f tok/s]%s\n",
-                D, m->arch_name, loaded * 1e3, n, (double)n / t_prefill, made, made > 1 ? (double)(made - 1) / t_decode : 0.0, R);
+        fprintf(stderr, "\n\n%s[%s | load %.0f ms | prompt %lld tokens, %.0f tok/s%s | generated %lld tokens, %.1f tok/s]%s\n",
+                D, m->arch_name, loaded * 1e3, n, (double)n / t_prefill, ttft_buf, made, made > 1 ? (double)(made - 1) / t_decode : 0.0, R);
     }
     if (show_stats) {
         if (made > 1 && t_decode > 0.0)

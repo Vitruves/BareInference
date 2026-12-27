@@ -1,8 +1,12 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Universal Apple AMX (M2/M3) + ARMv9 SME (M4/M5) accelerators for CPU LLM inference.
 // Architecture-agnostic operators (no model-specific specialization):
 //   1. k_amx_flash_attn_prefill: universal batched FlashAttention-2 (B_r=32, B_c=128) using
 //      AMX FMA16 WIDE (FP16 x FP16 -> exact FP32 accumulation + STZI) on M2/M3 or
-//      SME 2-way FP16->FP32 FMOPA on M4/M5. Supports any head_dim multiple of 32 (<=512),
+//      SME 2-way FP16->FP32 FMOPA on M4/M5. Supports any head_dim multiple of 32 (<=768),
 //      causal mask, sliding-window attention with ring-buffer wrap, arbitrary scale, and softcap.
 //   2. Apple M4/M5 ARMv9 SME (FEAT_SME, SVL=512-bit / 64B) runtime backend:
 //      - sme_available(): sysctlbyname("hw.optional.arm.FEAT_SME") + rdsvl == 64 check.
@@ -10,6 +14,7 @@
 //      - sme_fmopa_f16_32x32_chunk(): 2-way widening FP16->FP32 32x32 tile kernel with
 //        optional per-token FP32 scale and arbitrary output stride.
 #include "asm.h"
+#include "exp2.h"
 
 // Apple AMX instruction macros (M2/M3)
 .macro AMX op, reg
@@ -17,9 +22,11 @@
 .endm
 .macro LDX reg
     AMX     0, \reg
+    LOAD_FOUR 0, \reg
 .endm
 .macro LDY reg
     AMX     1, \reg
+    LOAD_FOUR 1, \reg
 .endm
 .macro STZI reg
     AMX     7, \reg
@@ -64,10 +71,12 @@
 .section __TEXT,__const
 .p2align 6
 ops_zero_block:
-    .zero   1024                            // 512 FP16 zeros for row padding
-fa_exp:
-    .float  1.44269504, 0.693359375, -2.12194440e-4, 0.0        // log2(e), ln2 high, ln2 low
-    .float  0.00138888889, 0.00833333333, 0.0416666667, 0.166666667
+    .zero   2048                            // 1024 FP16 zeros for row padding
+.p2align 6
+fa_mask:                                    // added to 32 scores: 0, or -inf for tokens that do not see the key
+    .fill   32, 4, 0
+    .fill   32, 4, 0xff800000
+    .fill   32, 4, 0
 
 .text
 
@@ -181,6 +190,15 @@ FUNC sme_fmopa_32x32_chunk
 FUNC sme_fmopa_f16_32x32_chunk
     SAVE_D8_D15
     .inst   0xd503477f                      // smstart
+    stp     x29, x30, [sp, #-16]!
+    bl      _sme_fmopa_f16_32x32_inner
+    ldp     x29, x30, [sp], #16
+    .inst   0xd503467f                      // smstop
+    LOAD_D8_D15
+    ret
+
+// Inner body assuming Streaming SVE + ZA are already active (hoists smstart/smstop across panel loops!)
+FUNC sme_fmopa_f16_32x32_inner
     .inst   0xc00800ff                      // zero {za}
     .inst   0x2598e3e0                      // ptrue p0.s, all
     .inst   0x2558e3e1                      // ptrue p1.h, all
@@ -253,15 +271,13 @@ FUNC sme_fmopa_f16_32x32_chunk
     cmp     w12, w10
     b.lo    4b
 
-6:  .inst   0xd503467f                      // smstop
-    LOAD_D8_D15
-    ret
+6:  ret
 
 // ================================================================
 // Module 2: Universal AMX/SME Batched FlashAttention-2 (Prefill)
 // ================================================================
 
-// Pack `n_rows` (1..32) x `n_cols` (multiple of 8, <= 512) FP16 rows (stride `stride_bytes`)
+// Pack `n_rows` (1..32) x `n_cols` (multiple of 8, <= 1024) FP16 rows (stride `stride_bytes`)
 // into transposed column-major `dst[n_cols][32]` FP16 (64 bytes per col), zero-padding rows >= n_rows.
 //   x0 = src, x1 = stride_bytes, x2 = n_rows, x3 = n_cols, x4 = dst
 // Clobbers: x5-x17, v0-v7, v16-v23 (preserves x19-x30, d8-d15).
@@ -385,21 +401,19 @@ amx_fma16_wide_32x32:
 #define AFA_RING        80
 #define AFA_SCALE       88
 #define AFA_CAP         92
+#define AFA_SINK        96
+#define AFA_HAS_SINK    100
+#define AFA_HEADS       104
 
 // The cached positions go by in tiles of FA_COLS. What follows the softmax (rescaling, the sums of P @ V and their way back
 // from AMX) costs the same for a tile of 32 positions as for one of 128.
 #define FA_COLS         128                 // a multiple of 32
 
 // Local stack frame layout (256-byte aligned SP; all fixed base offsets encode in 1 add imm!)
-//   [sp + 0    .. 255]   scalars (args copy + dynamic pointers + loop state)
-//   [sp + 256  .. 383]   m[32] (fp32)
-//   [sp + 384  .. 511]   l[32] (fp32)
-//   [sp + 512  .. 639]   alpha[32] (fp32)
-//   [sp + 4096 .. ]      P_row[32][FA_COLS] (fp16, 8 KB)
-//   [sp + 12288 .. ]     S[32][FA_COLS] (fp32, 16 KB; reused as dO[32][32] in Phase 3)
-//   [sp + 28672 .. ]     P_col[FA_COLS][32] (fp16, 8 KB, 256B aligned)
-//   [sp + 36864 .. ]     V_slice[FA_COLS][32] (fp16, 8 KB, 256B aligned)
-//   [sp + 45056 .. ]     dynamic: Q_col (H*64B), K_col (H*64B), O_acc (H*128B)
+//   [sp + 0    .. 255]   scalars (args copy + dynamic pointers + loop state), d8-d15
+//   [sp + 4096 .. ]      S[FA_COLS][32] (fp32, 16 KB; reused as dO[32][32] in Phase 3)
+//   [sp + 20480 .. ]     V_slice[FA_COLS][32] (fp16, 8 KB, 256B aligned)
+//   [sp + 28672 .. ]     dynamic: K_col (H * 2 FA_COLS B), then for each head SF_SIZE, Q_col (H * 64 B), O_acc (H * 128 B)
 #define LF_SME          96
 #define LF_QCOL         104
 #define LF_KCOL         112
@@ -407,52 +421,55 @@ amx_fma16_wide_32x32:
 #define LF_CURPOS       128
 #define LF_CURSLOT      136
 #define LF_REM          144
-#define LF_BC           152
-#define LF_KCP          160
-#define LF_M            256
-#define LF_L            384
-#define LF_ALPHA        512
-#define LF_PROW         4096
-#define LF_S            12288
-#define LF_PCOL         28672
-#define LF_VSLICE       36864
-#define LF_DYN          45056
+#define LF_KCP          152
+#define LF_SCALE        160
+#define LF_HEADS        168
+#define LF_SOFT         176
+#define LF_KEEP         192
+#define LF_S            4096
+#define LF_VSLICE       20480
+#define LF_DYN          28672
+// of LF_SOFT, a head: its largest score and the sum of its weights so far, what the last tile made of the sums before it, and
+// the weights of the tile
+#define SF_M            0
+#define SF_L            128
+#define SF_ALPHA        256
+#define SF_P            512
+#define SF_SIZE         (SF_P + FA_COLS * 64)
 
-// exp(x) for x <= 0, -inf included: the steps of EXPV (exp.h) without the upper limit, coefficients in whole registers.
-// v22 = scale of the scores
-.macro FA_CONST
-    ADDR    x9, fa_exp
-    ldp     q24, q25, [x9]
-    dup     v26.4s, v25.s[1]
-    dup     v27.4s, v25.s[2]
-    dup     v31.4s, v25.s[3]
-    movz    w9, #0xc2ae, lsl #16            // -87.0
-    dup     v28.4s, w9
-    fmov    v29.4s, #0.5
-    fmov    v30.4s, #1.0
-    ldr     s22, [sp, #AFA_SCALE]
+// The scores of a key, x16, plus 32 floats at x15
+.macro FA_MASK
+    ldp     q0, q1, [x15]
+    ldp     q2, q3, [x15, #32]
+    ldp     q4, q5, [x15, #64]
+    ldp     q6, q7, [x15, #96]
+    ldp     q16, q17, [x16]
+    ldp     q18, q19, [x16, #32]
+    ldp     q20, q21, [x16, #64]
+    ldp     q22, q23, [x16, #96]
+    fadd    v0.4s, v0.4s, v16.4s
+    fadd    v1.4s, v1.4s, v17.4s
+    fadd    v2.4s, v2.4s, v18.4s
+    fadd    v3.4s, v3.4s, v19.4s
+    fadd    v4.4s, v4.4s, v20.4s
+    fadd    v5.4s, v5.4s, v21.4s
+    fadd    v6.4s, v6.4s, v22.4s
+    fadd    v7.4s, v7.4s, v23.4s
+    stp     q0, q1, [x16]
+    stp     q2, q3, [x16, #32]
+    stp     q4, q5, [x16, #64]
+    stp     q6, q7, [x16, #96]
 .endm
-.macro FA_EXP x, k, p, t
-    fmax    \x\().4s, \x\().4s, v28.4s
-    fmul    \k\().4s, \x\().4s, v24.s[0]
-    frintn  \k\().4s, \k\().4s
-    fmls    \x\().4s, \k\().4s, v24.s[1]
-    fmls    \x\().4s, \k\().4s, v24.s[2]
-    fcvtns  \k\().4s, \k\().4s
-    mov     \p\().16b, v26.16b
-    fmla    \p\().4s, \x\().4s, v25.s[0]
-    mov     \t\().16b, v27.16b
-    fmla    \t\().4s, \p\().4s, \x\().4s
-    mov     \p\().16b, v31.16b
-    fmla    \p\().4s, \t\().4s, \x\().4s
-    mov     \t\().16b, v29.16b
-    fmla    \t\().4s, \p\().4s, \x\().4s
-    mov     \p\().16b, v30.16b
-    fmla    \p\().4s, \t\().4s, \x\().4s
-    mov     \t\().16b, v30.16b
-    fmla    \t\().4s, \p\().4s, \x\().4s
-    shl     \k\().4s, \k\().4s, #23
-    add     \x\().4s, \t\().4s, \k\().4s
+// Weights of 8 tokens for a key: exponents of the maximum in \b0, \b1, sums in \l0, \l1
+.macro FA_WEIGHTS b0, b1, l0, l1
+    ldp     q0, q1, [x0], #32
+    FA_EXP  v0, \b0, v2, v4, v6, 0
+    FA_EXP  v1, \b1, v3, v5, v7, 0
+    fadd    \l0\().4s, \l0\().4s, v0.4s
+    fadd    \l1\().4s, \l1\().4s, v1.4s
+    fcvtn   v0.4h, v0.4s
+    fcvtn2  v0.8h, v1.4s
+    str     q0, [x1], #16
 .endm
 
 // void k_amx_flash_attn_prefill(const struct amx_fa_args *args, int64_t use_sme)
@@ -460,12 +477,21 @@ FUNC k_amx_flash_attn_prefill
     PROLOGUE
     mov     x19, x0                         // args ptr
     mov     x20, x1                         // use_sme (0 = AMX, 1 = SME)
-    ldr     x21, [x19, #AFA_H]              // head_dim (multiple of 32, <= 512)
+    ldr     x21, [x19, #AFA_H]              // head_dim (multiple of 32, <= 768)
 
-    // Dynamic stack allocation: LF_DYN + head_dim * 256 + 256 alignment slack (176 KB at most), probed every 16 KB
-    lsl     x9, x21, #8                     // head_dim * 256
-    add     x9, x9, #LF_DYN
-    add     x9, x9, #256
+    ldr     x28, [x19, #AFA_HEADS]          // heads, 0 = 1
+    cmp     x28, #0
+    csinc   x28, x28, xzr, ne
+
+    // Dynamic stack allocation: LF_DYN + 256 H + heads (SF_SIZE + 192 H) + 256 alignment slack, probed every 16 KB: 292 KB for heads of 512 values in all,
+    // 415 KB for the most there may be, 2 heads of 576. The stack of a thread has 512 KB
+    lsl     x9, x21, #8                     // K_col: head_dim * 256
+    add     x10, x21, x21, lsl #1
+    mov     x11, #SF_SIZE
+    add     x10, x11, x10, lsl #6
+    madd    x9, x10, x28, x9
+    mov     x11, #(LF_DYN + 256)
+    add     x9, x9, x11
     mov     x10, sp
     sub     x11, x10, x9
     and     x11, x11, #-256                 // target 256B-aligned SP
@@ -477,7 +503,7 @@ FUNC k_amx_flash_attn_prefill
 1:  mov     sp, x11
     ldr     xzr, [sp]
 
-    // Copy struct amx_fa_args (96 bytes) into [sp + 0..95]
+    // Copy the first 96 bytes of struct amx_fa_args into [sp + 0..95]
     ldp     q0, q1, [x19]
     ldp     q2, q3, [x19, #32]
     ldp     q4, q5, [x19, #64]
@@ -485,42 +511,64 @@ FUNC k_amx_flash_attn_prefill
     stp     q2, q3, [sp, #32]
     stp     q4, q5, [sp, #64]
     str     x20, [sp, #LF_SME]
+    stp     d8, d9, [sp, #LF_KEEP]
+    stp     d10, d11, [sp, #(LF_KEEP + 16)]
+    stp     d12, d13, [sp, #(LF_KEEP + 32)]
+    stp     d14, d15, [sp, #(LF_KEEP + 48)]
 
     // Dynamic buffer pointers (all 256B aligned since H is multiple of 32)
-    add     x9, sp, #LF_DYN                 // Q_col
-    add     x10, x9, x21, lsl #6            // K_col = Q_col + H * 64
-    add     x11, x10, x21, lsl #6           // O_acc = K_col + H * 64
-    str     x9,  [sp, #LF_QCOL]
-    str     x10, [sp, #LF_KCOL]
-    str     x11, [sp, #LF_OACC]
+    add     x9, sp, #LF_DYN                 // K_col
+    add     x10, x9, x21, lsl #8            // soft = K_col + H * 256
+    mov     x14, #SF_SIZE
+    madd    x11, x14, x28, x10              // Q_col = soft + heads * SF_SIZE
+    mul     x12, x21, x28
+    add     x13, x11, x12, lsl #6           // O_acc = Q_col + heads * H * 64
+    str     x9,  [sp, #LF_KCOL]
+    stp     x28, x10, [sp, #LF_HEADS]
+    str     x11, [sp, #LF_QCOL]
+    str     x13, [sp, #LF_OACC]
 
-    // Zero O_acc[0..br-1][0..H-1]
+    // Zero O_acc[heads][0..br-1][0..H-1]
     ldr     x22, [sp, #AFA_BR]              // br (1..32)
-    mul     x12, x22, x21                   // total floats = br * H (multiple of 32)
+    lsl     x12, x12, #5
     movi    v0.4s, #0
-2:  stp     q0, q0, [x11], #32
-    stp     q0, q0, [x11], #32
+2:  stp     q0, q0, [x13], #32
+    stp     q0, q0, [x13], #32
     subs    x12, x12, #16
     b.ne    2b
 
-    // Init m[0..31] = -inf, l[0..31] = 0.0
+    // Init m[0..31] = has_sink ? sink : -inf, l[0..31] = has_sink ? 1.0 : 0.0
+    ldr     w11, [x19, #AFA_HAS_SINK]
     movz    w9, #0xff80, lsl #16
     dup     v1.4s, w9
-    add     x10, sp, #LF_M
-    add     x11, sp, #LF_L
+    cbz     w11, 3f
+    ldr     s1, [x19, #AFA_SINK]
+    dup     v1.4s, v1.s[0]
+    fmov    v0.4s, #1.0
+3:  mov     x13, x10
     mov     x12, #4
-3:  stp     q1, q1, [x10], #32
-    stp     q0, q0, [x11], #32
+4:  stp     q0, q0, [x13, #SF_L]
+    stp     q1, q1, [x13], #32
     subs    x12, x12, #1
+    b.ne    4b
+    add     x10, x10, x14
+    subs    x28, x28, #1
     b.ne    3b
 
-    // Pack Q[0..br-1][0..H-1] ONCE into Q_col[H][32]
-    ldr     x0, [sp, #AFA_Q]
+    // Pack Q[0..br-1][0..H-1] of each head ONCE into its Q_col[H][32]
+    ldr     x24, [sp, #AFA_Q]
+    ldp     x28, x27, [sp, #LF_HEADS]
+    ldr     x27, [sp, #LF_QCOL]
+5:  mov     x0, x24
     ldr     x1, [sp, #AFA_QSTRIDE]
     mov     x2, x22                         // br
     mov     x3, x21                         // head_dim
-    ldr     x4, [sp, #LF_QCOL]
+    mov     x4, x27
     bl      pack_f16_32_rows
+    add     x24, x24, x21, lsl #1
+    add     x27, x27, x21, lsl #6
+    subs    x28, x28, #1
+    b.ne    5b
 
     // Compute KV range covering all tokens in [pos0 .. pos0 + br - 1]:
     //   kv_start = max(0, pos0 + 1 - window)
@@ -556,99 +604,69 @@ FUNC k_amx_flash_attn_prefill
     sub     x9, x9, x25                     // slots left before ring wrap
     cmp     x26, x9
     csel    x26, x9, x26, hi                // clamp to contiguous run
-    str     x26, [sp, #LF_BC]
     add     x9, x26, #3
     and     x9, x9, #~3
     str     x9, [sp, #LF_KCP]               // kc_p = (bc + 3) & ~3
 
-    // ---- Phase 1: S = Q @ K^T (FP32), 32 positions at a time: K[cur_slot + x23 ..] -> K_col[H][32], zeros after the last one
+    // K[cur_slot ..] -> K_col[4][H][32], 32 positions at a time, zeros after the last one: once for all heads
     mov     x23, #0
-9:  lsl     x1, x21, #1                     // k_stride = H * 2 bytes
+8:  lsl     x1, x21, #1                     // k_stride = H * 2 bytes
     ldr     x0, [sp, #AFA_K]
     add     x9, x25, x23
     madd    x0, x9, x1, x0
-    sub     x2, x26, x23
+    sub     x2, x26, x23                    // rows, as many as 32
     mov     x9, #32
     cmp     x2, x9
     csel    x2, x2, x9, lo
     mov     x3, x21                         // head_dim
     ldr     x4, [sp, #LF_KCOL]
+    lsl     x9, x23, #1
+    madd    x4, x9, x21, x4
     bl      pack_f16_32_rows
+    add     x23, x23, #32
+    cmp     x23, x26
+    b.lo    8b
+    mov     x28, #0                         // head
 
-    ldr     x0, [sp, #LF_KCOL]              // X = K_col
-    ldr     x1, [sp, #LF_QCOL]              // Y = Q_col
+    // ---- Phase 1: S = K @ Q^T (FP32), 32 positions at a time. A row per position, so that a lane of the softmax is a token,
+    // and the weights are in the order that P @ V reads.
+fa_amx_head:
+    mov     x23, #0
+9:  ldr     x0, [sp, #LF_QCOL]              // X = Q_col of the head
+    mul     x9, x28, x21
+    add     x0, x0, x9, lsl #6
+    ldr     x1, [sp, #LF_KCOL]              // Y = K_col
+    lsl     x9, x23, #1
+    madd    x1, x9, x21, x1
     mov     x2, x21                         // K = head_dim
     add     x3, sp, #LF_S
-    add     x3, x3, x23, lsl #2             // out = S[br][x23 ..] fp32
-    mov     x4, x22                         // br
+    add     x3, x3, x23, lsl #7             // out = S[x23 ..][32] fp32
+    sub     x4, x26, x23                    // positions
+    mov     x9, #32
+    cmp     x4, x9
+    csel    x4, x4, x9, lo
     cbnz    x20, 10f
-    mov     x5, #(4 * FA_COLS)
+    mov     x5, #128
     bl      amx_fma16_wide_32x32
     b       11f
 10: mov     x5, #0                          // scales = NULL
-    mov     x6, #(4 * FA_COLS)
+    mov     x6, #128
     mov     w7, #1                          // first_chunk = 1 (overwrite)
     bl      _sme_fmopa_f16_32x32_chunk
 11: add     x23, x23, #32
     cmp     x23, x26
     b.lo    9b
 
-    // ---- Phase 2: Vectorized Online Softmax per query token t = 0 .. br - 1
-    // Applies exact causal + sliding-window mask, scale, optional softcap, exp, updates m/l/alpha,
-    // and writes contiguous FP16 P_row[t][0..bc-1]. Only the groups of 16 positions that token t sees are computed.
-    FA_CONST
-    mov     x23, #0                         // t = 0 .. br - 1
-.Lfa_sm_tok:
-    ldp     x9, x10, [sp, #AFA_POS0]        // x9 = pos0, x10 = window
-    add     x9, x9, x23                     // p_q = pos0 + t
-    ldr     x11, [sp, #LF_CURPOS]
-    // j_lo = max(0, (p_q - window + 1) - cur_pos)
-    sub     x13, x9, x10
-    add     x13, x13, #1
-    sub     x13, x13, x11
-    cmp     x13, #0
-    csel    x13, xzr, x13, lt
-    // j_hi = min(bc, (p_q + 1) - cur_pos)
-    add     x14, x9, #1
-    sub     x14, x14, x11
-    cmp     x14, x26
-    csel    x14, x26, x14, gt
-    cmp     x13, x14
-    b.ge    .Lfa_sm_skip                    // no valid keys for this token in this tile!
-
-    and     x27, x13, #~15                  // computed: positions x27 to x28
-    add     x28, x14, #15
-    and     x28, x28, #~15
-    add     x24, sp, #LF_S
-    add     x24, x24, x23, lsl #9           // s_row = S + t * 4 * FA_COLS
-.if FA_COLS != 128
-.error "strides of S and P_row"
-.endif
-    // Mask S[t][x27..j_lo-1] and S[t][j_hi..x28-1] with -inf
-    movz    w10, #0xff80, lsl #16           // -inf
-    mov     x11, x27
-20: cmp     x11, x13
-    b.hs    21f
-    str     w10, [x24, x11, lsl #2]
-    add     x11, x11, #1
-    b       20b
-21: mov     x11, x14
-22: cmp     x11, x28
-    b.hs    23f
-    str     w10, [x24, x11, lsl #2]
-    add     x11, x11, #1
-    b       22b
-23: add     x24, x24, x27, lsl #2           // the first one computed
-    sub     x19, x28, x27                   // how many
-
-    // The scale (positive, so -inf stays) is applied on the fly, except before a softcap (preserves -inf)
-    fmov    s23, s22
+    // ---- Phase 2: Online Softmax, all tokens at once: 32 lanes in 8 registers. First the optional softcap.
+    ldr     s22, [sp, #AFA_SCALE]
     ldr     s0, [sp, #AFA_CAP]
     fcmp    s0, #0.0
-    b.eq    25f
-    mov     x11, x24
-    mov     x12, x19
-24: ldp     q1, q2, [x11]
+    b.eq    13f
+    add     x0, sp, #LF_S
+    lsl     x1, x26, #5
+    mov     x11, x0
+    mov     x12, x1
+12: ldp     q1, q2, [x11]
     ldp     q3, q4, [x11, #32]
     fmul    v1.4s, v1.4s, v22.s[0]
     fmul    v2.4s, v2.4s, v22.s[0]
@@ -657,153 +675,132 @@ FUNC k_amx_flash_attn_prefill
     stp     q1, q2, [x11], #32
     stp     q3, q4, [x11], #32
     subs    x12, x12, #16
-    b.ne    24b
-    mov     x0, x24
-    mov     x1, x19
+    b.ne    12b
     bl      _k_softcap
-    FA_CONST
-    fmov    s23, #1.0
+    fmov    s22, #1.0
+13: str     s22, [sp, #LF_SCALE]
 
-25: // Find m_tile = scale * max(S[t]), which is the maximum of the scaled scores
-    movz    w10, #0xff80, lsl #16
-    dup     v1.4s, w10
-    mov     v2.16b, v1.16b
-    mov     v3.16b, v1.16b
-    mov     v4.16b, v1.16b
-    mov     x11, x24
-    mov     x12, x19
-26: ldp     q5, q6, [x11], #32
-    ldp     q7, q16, [x11], #32
-    fmax    v1.4s, v1.4s, v5.4s
-    fmax    v2.4s, v2.4s, v6.4s
-    fmax    v3.4s, v3.4s, v7.4s
-    fmax    v4.4s, v4.4s, v16.4s
-    subs    x12, x12, #16
-    b.ne    26b
-    fmax    v1.4s, v1.4s, v2.4s
-    fmax    v3.4s, v3.4s, v4.4s
-    fmax    v1.4s, v1.4s, v3.4s
-    fmaxv   s1, v1.4s
-    fmul    s1, s1, s23                     // s1 = m_tile
+    // -inf where a token does not see a position: those after it (tokens 0 .. p - pos0 - 1 of position p) ...
+    ldp     x9, x10, [sp, #AFA_POS0]        // x9 = pos0, x10 = window
+    ldr     x11, [sp, #LF_CURPOS]
+    ADDR    x12, fa_mask
+    sub     x13, x11, x9                    // p - pos0, p = first position of the tile
+    mov     x14, #1
+    cmp     x13, x14
+    csel    x14, x13, x14, gt               // tokens that do not see it: from 1 up
+    sub     x17, x14, x13                   // the first such position in the tile
+14: cmp     x17, x26
+    b.ge    15f
+    mov     x15, #64
+    sub     x15, x15, x14
+    add     x15, x12, x15, lsl #2
+    add     x16, sp, #LF_S
+    add     x16, x16, x17, lsl #7
+    FA_MASK
+    add     x14, x14, #1
+    add     x17, x17, #1
+    b       14b
+15: // ... and those that have left its window (tokens p + window - pos0 and up)
+    add     x14, x13, x10
+    mov     x17, #0
+16: cmp     x14, x22
+    b.ge    17f
+    cmp     x17, x26
+    b.ge    17f
+    mov     x15, #32
+    sub     x15, x15, x14
+    add     x15, x12, x15, lsl #2
+    add     x16, sp, #LF_S
+    add     x16, x16, x17, lsl #7
+    FA_MASK
+    add     x14, x14, #1
+    add     x17, x17, #1
+    b       16b
 
-    // Update m[t] and compute alpha[t] = exp(m_old - m_new)
-    add     x14, sp, #LF_M
-    ldr     s2, [x14, x23, lsl #2]          // m_old
-    fmax    s3, s2, s1                      // m_new
-    str     s3, [x14, x23, lsl #2]
-    dup     v20.4s, v3.s[0]
-    fcmp    s2, s3
-    b.eq    27f                             // m_old == m_new -> alpha = 1.0
-    fmov    w15, s2
-    movz    w10, #0xff80, lsl #16
-    cmp     w15, w10
-    b.eq    28f                             // m_old == -inf -> alpha = 0.0
-    fsub    s17, s2, s3                     // m_old - m_new < 0
-    dup     v17.4s, v17.s[0]
-    FA_EXP  v17, v5, v6, v7
-    b       29f
-27: fmov    s17, #1.0
-    b       29f
-28: movi    d17, #0
-29: add     x14, sp, #LF_ALPHA
-    str     s17, [x14, x23, lsl #2]
+17: // The largest score of each token
+    movz    w10, #0xff80, lsl #16           // -inf
+    .irp    r, v0, v1, v2, v3, v4, v5, v6, v7
+    dup     \r\().4s, w10
+    .endr
+    add     x0, sp, #LF_S
+    mov     x12, x26
+18: ldp     q16, q17, [x0], #32
+    ldp     q18, q19, [x0], #32
+    ldp     q20, q21, [x0], #32
+    ldp     q22, q23, [x0], #32
+    fmax    v0.4s, v0.4s, v16.4s
+    fmax    v1.4s, v1.4s, v17.4s
+    fmax    v2.4s, v2.4s, v18.4s
+    fmax    v3.4s, v3.4s, v19.4s
+    fmax    v4.4s, v4.4s, v20.4s
+    fmax    v5.4s, v5.4s, v21.4s
+    fmax    v6.4s, v6.4s, v22.4s
+    fmax    v7.4s, v7.4s, v23.4s
+    subs    x12, x12, #1
+    b.ne    18b
 
-    // Vectorized P = exp(S[t] - m_new), sum l_tile, pack contiguous FP16 -> P_row[t], zeros where nothing was computed
-    add     x12, sp, #LF_PROW
-    add     x12, x12, x23, lsl #8           // P_row + t * 2 * FA_COLS
-    movi    v18.2d, #0                      // l_tile accum 0
-    movi    v19.2d, #0                      // l_tile accum 1
-    cbz     x27, 30f
-    mov     x13, x27
-291:stp     q18, q19, [x12], #32
-    subs    x13, x13, #16
-    b.ne    291b
-30:
-.rept 2
-    ldp     q0, q1, [x24], #32
-    fmul    v0.4s, v0.4s, v23.s[0]
-    fmul    v1.4s, v1.4s, v23.s[0]
-    fsub    v0.4s, v0.4s, v20.4s
-    fsub    v1.4s, v1.4s, v20.4s
-    FA_EXP  v0, v2, v4, v6
-    FA_EXP  v1, v3, v5, v7
-    fadd    v18.4s, v18.4s, v0.4s
-    fadd    v19.4s, v19.4s, v1.4s
-    fcvtn   v0.4h, v0.4s
-    fcvtn2  v0.8h, v1.4s
-    str     q0, [x12], #16
-.endr
-    subs    x19, x19, #16
-    b.ne    30b
+    // m = max(m_old, tile), alpha = exp(m_old - m), l = l alpha + sum of the weights exp(S - m). Exponent of \r: v8 + \r
+    FA_EXP_CONST
+    ldr     s29, [sp, #LF_SCALE]
+    ldr     x14, [sp, #LF_SOFT]
+    mov     x9, #SF_SIZE
+    madd    x14, x9, x28, x14               // SF_M of the head
+    add     x15, x14, #SF_L
+    add     x16, x14, #SF_ALPHA
+    add     x1, x14, #SF_P
+.macro FA_MAX r, b, l
+    ldr     q30, [x14]                      // m_old
+    fmul    v\r\().4s, v\r\().4s, v29.s[0]
+    fmax    v\r\().4s, v\r\().4s, v30.4s
+    str     q\r, [x14], #16
+    fsub    v30.4s, v30.4s, v\r\().4s
+    mov     v\b\().16b, v28.16b
+    fmls    v\b\().4s, v\r\().4s, v24.s[2]
+    FA_EXP  v30, v28, v31, v\r, v\l, 2
+    str     q30, [x16], #16
+    ldr     q\l, [x15], #16
+    fmul    v\l\().4s, v\l\().4s, v30.4s
+.endm
+    FA_MAX  0, 8, 16
+    FA_MAX  1, 9, 17
+    FA_MAX  2, 10, 18
+    FA_MAX  3, 11, 19
+    FA_MAX  4, 12, 20
+    FA_MAX  5, 13, 21
+    FA_MAX  6, 14, 22
+    FA_MAX  7, 15, 23
+    fmul    s29, s29, v24.s[2]
+    mov     v24.s[0], v29.s[0]              // scale log2(e)
 
-    // l[t] = l[t] * alpha[t] + l_tile
-    fadd    v18.4s, v18.4s, v19.4s
-    faddp   v18.4s, v18.4s, v18.4s
-    faddp   s18, v18.2s
-    add     x14, sp, #LF_L
-    ldr     s5, [x14, x23, lsl #2]
-    fmadd   s18, s5, s17, s18
-    str     s18, [x14, x23, lsl #2]
-    b       31f
+    add     x0, sp, #LF_S
+    mov     x12, x26
+19: FA_WEIGHTS v8, v9, v16, v17
+    FA_WEIGHTS v10, v11, v18, v19
+    FA_WEIGHTS v12, v13, v20, v21
+    FA_WEIGHTS v14, v15, v22, v23
+    subs    x12, x12, #1
+    b.ne    19b
+    sub     x15, x15, #128
+    stp     q16, q17, [x15]
+    stp     q18, q19, [x15, #32]
+    stp     q20, q21, [x15, #64]
+    stp     q22, q23, [x15, #96]
+    ldr     x12, [sp, #LF_KCP]              // zeros up to a multiple of 4 positions
+    movi    v0.2d, #0
+20: cmp     x12, x26
+    b.eq    21f
+    stp     q0, q0, [x1], #32
+    stp     q0, q0, [x1], #32
+    sub     x12, x12, #1
+    b       20b
+21: add     x28, x28, #1
+    ldr     x9, [sp, #LF_HEADS]
+    cmp     x28, x9
+    b.lo    fa_amx_head
 
-.Lfa_sm_skip:
-    // Token t has zero visible keys in this KV tile: alpha[t] = 1.0, P_row[t] = 0
-    fmov    s4, #1.0
-    add     x14, sp, #LF_ALPHA
-    str     s4, [x14, x23, lsl #2]
-    add     x12, sp, #LF_PROW
-    add     x12, x12, x23, lsl #8
-    mov     x28, #0
-
-31: movi    v0.2d, #0                       // zeros up to a multiple of 16 positions
-32: cmp     x28, x26
-    b.hs    33f
-    stp     q0, q0, [x12], #32
-    add     x28, x28, #16
-    b       32b
-33: add     x23, x23, #1
-    cmp     x23, x22
-    b.lo    .Lfa_sm_tok
-
-    // Transpose P_row[br][bc] -> P_col[bc][32] (for Y operand of P @ V)
-    add     x0, sp, #LF_PROW
-    mov     x1, #(2 * FA_COLS)
-    mov     x2, x22                         // br
-    add     x3, x26, #7
-    and     x3, x3, #~7
-    add     x4, sp, #LF_PCOL
-    bl      pack_f16_32_rows
-
-    // ---- Phase 3a: Lazy Online Rescale O_acc[t][0..H-1] *= alpha[t] (skip 0.0 or 1.0!)
-    ldr     x24, [sp, #LF_OACC]
-    lsl     x27, x21, #2                    // o_acc row stride = H * 4 bytes
-    mov     x23, #0
-35: add     x14, sp, #LF_ALPHA
-    ldr     s0, [x14, x23, lsl #2]
-    fmov    w9, s0
-    cbz     w9, 37f                         // alpha == 0.0 (first tile, O_acc already 0)
-    movz    w10, #0x3f80, lsl #16
-    cmp     w9, w10
-    b.eq    37f                             // alpha == 1.0 (no new max)
-    dup     v0.4s, v0.s[0]
-    madd    x0, x23, x27, x24
-    mov     x1, x21
-36: ldp     q1, q2, [x0]
-    ldp     q3, q4, [x0, #32]
-    fmul    v1.4s, v1.4s, v0.4s
-    fmul    v2.4s, v2.4s, v0.4s
-    fmul    v3.4s, v3.4s, v0.4s
-    fmul    v4.4s, v4.4s, v0.4s
-    stp     q1, q2, [x0], #32
-    stp     q3, q4, [x0], #32
-    subs    x1, x1, #16
-    b.ne    36b
-37: add     x23, x23, #1
-    cmp     x23, x22
-    b.lo    35b
-
-    // ---- Phase 3b: Batched Value Accumulation O_acc += P @ V in 32-dim slices
+    // ---- Phase 3: Batched Value Accumulation O_acc = O_acc * alpha + P @ V in 32-dim slices, V read once for all heads
     lsl     x28, x21, #1                    // v_stride = H * 2 bytes
+    lsl     x27, x21, #2                    // O_acc row stride = H * 4 bytes
     ldr     x19, [sp, #AFA_V]
     madd    x19, x25, x28, x19              // v_tile_base = V + cur_slot * H * 2
     mov     x23, #0                         // d0 = 0, 32, ..., H - 32
@@ -827,9 +824,13 @@ FUNC k_amx_flash_attn_prefill
     stp     q0, q0, [x1], #32
     subs    x2, x2, #1
     b.ne    42b
-43: // dO[br][32] = P_col^T @ V_slice (reusing FA_S buffer!)
+43: mov     x24, #0                         // head
+fa_amx_values:                              // dO[br][32] = P^T @ V_slice (reusing the S buffer!)
     add     x0, sp, #LF_VSLICE              // X = V_slice
-    add     x1, sp, #LF_PCOL                // Y = P_col
+    ldr     x1, [sp, #LF_SOFT]
+    mov     x9, #SF_SIZE
+    madd    x1, x9, x24, x1
+    add     x1, x1, #SF_P                   // Y = P of the head
     ldr     x2, [sp, #LF_KCP]               // K = kc_p (multiple of 4)
     add     x3, sp, #LF_S                   // out = dO[br][32] fp32
     mov     x4, x22                         // br
@@ -841,11 +842,19 @@ FUNC k_amx_flash_attn_prefill
     mov     x6, #128
     mov     w7, #1
     bl      _sme_fmopa_f16_32x32_chunk
-45: // O_acc[t][d0..d0+31] += dO[t][0..31] for t = 0 .. br - 1
+45: // O_acc[t][d0..d0+31] = O_acc[t][d0..d0+31] * alpha[t] + dO[t][0..31] for t = 0 .. br - 1
     add     x0, sp, #LF_S                   // dO cursor
-    add     x1, x24, x23, lsl #2            // O_acc + d0 * 4
+    ldr     x3, [sp, #LF_SOFT]
+    mov     x9, #SF_SIZE
+    madd    x3, x9, x24, x3
+    add     x3, x3, #SF_ALPHA
+    ldr     x1, [sp, #LF_OACC]
+    mul     x9, x24, x21
+    add     x1, x1, x9, lsl #7
+    add     x1, x1, x23, lsl #2             // O_acc of the head + d0 * 4
     mov     x2, x22                         // br
-46: ldp     q0, q1, [x0]
+46: ldr     s24, [x3], #4
+    ldp     q0, q1, [x0]
     ldp     q2, q3, [x0, #32]
     ldp     q4, q5, [x0, #64]
     ldp     q6, q7, [x0, #96]
@@ -854,21 +863,25 @@ FUNC k_amx_flash_attn_prefill
     ldp     q18, q19, [x1, #32]
     ldp     q20, q21, [x1, #64]
     ldp     q22, q23, [x1, #96]
-    fadd    v16.4s, v16.4s, v0.4s
-    fadd    v17.4s, v17.4s, v1.4s
-    fadd    v18.4s, v18.4s, v2.4s
-    fadd    v19.4s, v19.4s, v3.4s
-    fadd    v20.4s, v20.4s, v4.4s
-    fadd    v21.4s, v21.4s, v5.4s
-    fadd    v22.4s, v22.4s, v6.4s
-    fadd    v23.4s, v23.4s, v7.4s
-    stp     q16, q17, [x1]
-    stp     q18, q19, [x1, #32]
-    stp     q20, q21, [x1, #64]
-    stp     q22, q23, [x1, #96]
+    fmla    v0.4s, v16.4s, v24.s[0]
+    fmla    v1.4s, v17.4s, v24.s[0]
+    fmla    v2.4s, v18.4s, v24.s[0]
+    fmla    v3.4s, v19.4s, v24.s[0]
+    fmla    v4.4s, v20.4s, v24.s[0]
+    fmla    v5.4s, v21.4s, v24.s[0]
+    fmla    v6.4s, v22.4s, v24.s[0]
+    fmla    v7.4s, v23.4s, v24.s[0]
+    stp     q0, q1, [x1]
+    stp     q2, q3, [x1, #32]
+    stp     q4, q5, [x1, #64]
+    stp     q6, q7, [x1, #96]
     add     x1, x1, x27                     // next token in O_acc
     subs    x2, x2, #1
     b.ne    46b
+    add     x24, x24, #1
+    ldr     x9, [sp, #LF_HEADS]
+    cmp     x24, x9
+    b.lo    fa_amx_values
 
     add     x23, x23, #32
     cmp     x23, x21
@@ -897,10 +910,12 @@ FUNC k_amx_flash_attn_prefill
     ldr     x25, [sp, #AFA_OUT]
     ldr     x26, [sp, #AFA_OSTRIDE]
     lsl     x27, x21, #2                    // O_acc row stride = H * 4
+    ldp     x28, x14, [sp, #LF_HEADS]
+    add     x14, x14, #SF_L
+    mov     x15, #SF_SIZE
     fmov    s1, #1.0
-    mov     x23, #0
-51: add     x14, sp, #LF_L
-    ldr     s0, [x14, x23, lsl #2]
+49: mov     x23, #0
+51: ldr     s0, [x14, x23, lsl #2]
     fdiv    s0, s1, s0                      // 1.0 / l[t]
     dup     v0.4s, v0.s[0]
     madd    x0, x23, x27, x24               // src = O_acc[t]
@@ -919,6 +934,15 @@ FUNC k_amx_flash_attn_prefill
     add     x23, x23, #1
     cmp     x23, x22
     b.lo    51b
+    add     x24, x24, x21, lsl #7           // the next head
+    add     x25, x25, x27
+    add     x14, x14, x15
+    subs    x28, x28, #1
+    b.ne    49b
 
+    ldp     d8, d9, [sp, #LF_KEEP]
+    ldp     d10, d11, [sp, #(LF_KEEP + 16)]
+    ldp     d12, d13, [sp, #(LF_KEEP + 32)]
+    ldp     d14, d15, [sp, #(LF_KEEP + 48)]
     mov     sp, x29
     EPILOGUE

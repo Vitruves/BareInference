@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // What the output screen loses, measured once when the model is loaded. The screen scores every token with weights of 2
 // or 4 bits. A few columns of the output matrix hold values far outside that range, on rows such as <think> or
 // <|im_end|>, and the state is large in just these columns: there the loss is put back exactly. The loss of the other
@@ -545,7 +549,7 @@ static void *screen_build(void *arg) {
     // (bare_finish only reads the top ~16..128 candidate rows per token).
     if (e->output && e->output != e->embd && m->file && m->file_sz > 0) {
         uint64_t ram = 0; size_t rsz = sizeof ram;
-        if (sysctlbyname("hw.memsize", &ram, &rsz, NULL, 0) == 0 && ram > 0 && (uint64_t)m->file_sz > ram / 3) {
+        if (sysctlbyname("hw.memsize", &ram, &rsz, NULL, 0) == 0 && ram > 0 && (uint64_t)m->file_sz > (ram * 3) / 5) {
             int64_t rb = bare_type_row_bytes(e->out_type, e->n_embd);
             if (rb > 0) {
                 const uint8_t *ostart = e->output;
@@ -559,6 +563,11 @@ static void *screen_build(void *arg) {
             }
         }
     }
+
+    // Every token reads the whole screen and its columns. When memory is short, macOS compresses what a program has not used for
+    // a second, and each token then waits for it to come back: wired, it stays.
+    mlock((void *)(uintptr_t)e->screen, (size_t)((e->n_vocab + 63) & ~63) * screen_row_bytes(e, m->screen_bits));
+    if (screen_target && screen_target->cols) mlock(screen_target->cols, (size_t)((e->n_vocab + BLOCK - 1) / BLOCK * BLOCK * SCREEN_COLS) * 2);
 
     __atomic_store_n(&screen_pct, 100, __ATOMIC_RELEASE);
     __atomic_store_n(&screen_done, 1, __ATOMIC_RELEASE);

@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Universal ARM64 NEON SIMD dequantization, format conversion, screen packing, and exact output scoring
 // for all standard GGML weight types: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K,
 // Q5_K, Q6_K, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, TQ1_0, TQ2_0, MXFP4.
@@ -27,7 +31,7 @@ _iq3_grid:
 // Dispatch table indexed by ggml_type (0..39): { blck_size (8), type_bytes (8), decoder_fn (8) } = 24 bytes
 .section __DATA,__const
 .p2align 3
-#define MAX_GGML_TYPE 51
+#define MAX_GGML_TYPE 56
 .macro TINFO blck, bytes, fn
     .quad \blck, \bytes, \fn
 .endm
@@ -87,6 +91,11 @@ type_table:
     TNONE                                   // 49: virtual TYPE_BP4_H2
     TINFO  32,  10, _k_dequant_b_stub       // 50: TYPE_VQ2 (32x32 2D Gaussian VQ LUT tile = 320B = 10B/row avg)
     TINFO  32,  14, _k_dequant_b_stub       // 51: TYPE_VQ3 (32x32 2D Gaussian 64-centroid VQ LUT tile = 448B = 14B/row avg)
+    TINFO 128,  66, _k_dequant_b_stub       // 52: TYPE_B4S  (32x128 pre-signed 4-bit superblock = 2112B = 4.125 bpw)
+    TINFO 128,  68, _k_dequant_b_stub       // 53: TYPE_B4AS (32x128 affine 4-bit superblock     = 2176B = 4.250 bpw)
+    TINFO 128,  34, _k_dequant_b_stub       // 54: TYPE_VQ2S (32x128 Hadamard 16c 2D-VQ superblock = 1088B = 2.125 bpw)
+    TINFO 128,  50, _k_dequant_b_stub       // 55: TYPE_VQ3S (32x128 Hadamard 64c 2D-VQ superblock = 1600B = 3.125 bpw)
+    TINFO  32,  50, _k_dequant_b_stub       // 56: TYPE_B12 (32x32 tile = 1600B = 50B/row avg)
 
 .text
 // ---------------------------------------------------------------- shared helper macro

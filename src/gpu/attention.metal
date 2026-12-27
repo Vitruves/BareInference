@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Attention over a cache that is a ring of u0 positions per head, for heads of up to 512 values.
 // p0 queries, p1 keys, p2 values [kv head][ring][H] (half), p3 out (half), p4 0 or [Q, gate] of each head (float), p5 pieces
 // u0 ring, u1 position of the first token, u2 H, u3 heads per kv head, u5 window, u6 scale, u7 cap of the scores or 0 (float)
@@ -97,108 +101,93 @@ kernel void attend_join(constant Args &a [[buffer(0)]], GROUP) {
     }
 }
 
-// ---- A prompt: 8 tokens (t.x) of one head (t.y) by 4 SIMD groups, each with a quarter of the values, against 16 keys at a time
-// with 8x8 products. u2 = H | heads << 16, u3 = heads per kv head | tokens << 16, u4 stride of out. The weights are relative to
-// the largest score so far, m: when it grows, what was summed is scaled down by the diagonal matrix in down.
-// N = 8x8 blocks of values per SIMD group, H / 32, or 0 for any H up to 512. A known N keeps q and o in registers.
-template <uint N, bool CAP> kernel void attend_prompt(constant Args &a [[buffer(0)]], GROUP, SIMD) {
-    #define EACH(j) UNROLL for (uint j = 0; j < T; j++)
-    threadgroup float scores[4 * 128], down[64];
-    threadgroup half weights[128], edge[4 * 128];
-    threadgroup bool grown[1];
-    const uint H = N ? N * 32 : a.u2 & 0xffff, T = N ? N : H / 32;
-    uint heads = a.u2 >> 16, tokens = a.u3 >> 16, mine = sg * (H / 4), tok = t.x * 8, ring = a.u0;
-    uint from = a.u1 + tok + 1 > a.u5 ? a.u1 + tok + 1 - a.u5 : 0, count = a.u1 + min(tok + 8, tokens) - from, slot = from % ring;
-    ulong base = ulong(t.y / (a.u3 & 0xffff)) * ring * H + mine;
-    float scale = as_type<float>(a.u6), cap = as_type<float>(a.u7), m = -1e30f, s = 0;
-    threadgroup half *own = edge + sg * 128;
-    uint r = l >> 2, c = (l & 3) * 2;           // a lane's place in 8 rows of 8 values, two at a time
-    simdgroup_half8x8 q[N ? N : 16];
-    simdgroup_float8x8 o[N ? N : 16], f;
-    EACH(j) {
-        device const half *x = (device const half *)a.p0 + (ulong(min(tok + r, tokens - 1)) * heads + t.y) * H + mine + j * 8 + c;
-        own[r * 8 + c] = x[0]; own[r * 8 + c + 1] = x[1];
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        simdgroup_load(q[j], own, 8);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        o[j] = simdgroup_float8x8(0);
+// ---- A prompt: 16 tokens (t.x) of one head (t.y) against B x 8 keys at a time, with 8x8 products. G SIMD groups have 8 N of
+// its H values each. u2 = H | heads << 16, u3 = heads per kv head | tokens << 16, u4 stride of out.
+// What costs is the reading of blocks, so each serves two products, and none is read transposed (a third slower): the scores
+// are keys x queries. Everybody adds up the scores of all and does the whole softmax: one barrier a step, and nobody waits.
+// Every H has a kernel of its own: only loops of known length keep the sums in registers, which is twice as fast.
+typedef simdgroup_half8x8 H8;
+typedef simdgroup_float8x8 F8;
+#define EACH(i, n) UNROLL for (uint i = 0; i < n; i++)
+// A lane has two neighbours of a row of an 8x8 matrix: rows and columns go by quadrants of 4x4. test_gpu checks it.
+inline uint lane_row(uint l) { return (l >> 1 & 3) | l >> 4 << 2; }
+inline uint lane_column(uint l) { return (l & 1 | l >> 2 & 2) * 2; }
+inline float2 lane(F8 m) { return (thread float2 &)m; }
+inline F8 lanes(float2 x) { return (thread F8 &)x; }
+inline H8 lanes(half2 x) { return (thread H8 &)x; }
+inline float row_max(float x) { x = max(x, simd_shuffle_xor(x, 1)); return max(x, simd_shuffle_xor(x, 8)); }
+inline float row_sum(float x) { x += simd_shuffle_xor(x, 1); return x + simd_shuffle_xor(x, 8); }
+
+template <uint N, uint G, uint B, bool CAP> kernel void attend_prompt(constant Args &a [[buffer(0)]], GROUP, SIMD) {
+    enum { H = 8 * N * G, STEP = 8 * B };
+    threadgroup half turned[H * 16];                 // the queries of each SIMD group: [value][token]
+    threadgroup float parts[2][G][STEP][16];            // its part of the scores: [key][token]. Two, for this step and the next
+    uint heads = a.u2 >> 16, tokens = a.u3 >> 16, tok = t.x * 16, ring = a.u0, pos = a.u1 + tok, r = lane_row(l), c = lane_column(l);
+    uint from = pos + 1 > a.u5 ? pos + 1 - a.u5 : 0, end = a.u1 + min(tok + 16, tokens), slot = from % ring;
+    ulong mine = sg * N * 8, base = ulong(t.y / (a.u3 % 65536)) * ring * H + mine;
+    device const half *keys = (device const half *)a.p1 + base, *values = (device const half *)a.p2 + base;
+    threadgroup half *q = turned + sg * N * 128;
+    float cap = as_type<float>(a.u7) * M_LOG2E_F, scale = as_type<float>(a.u6) * M_LOG2E_F, m[2] = {-1e30f, -1e30f}, s[2] = {0, 0};
+    F8 o[2][N];
+    EACH(x, 2) {
+        device const half *p = (device const half *)a.p0 + (ulong(min(tok + x * 8 + r, tokens - 1)) * heads + t.y) * H + mine + c;
+        EACH(j, N) { EACH(i, 2) q[(j * 8 + c + i) * 16 + x * 8 + r] = p[j * 8 + i]; o[x][j] = F8(0); }
     }
-    for (uint i = 0; i < count; i += 16) {
-        uint keys = min(16u, count - i);
-        // use(j, 8 cached rows, the 8 after them) for each block of columns j of this SIMD group
-        auto cached = [&](device uchar *cache, bool turn, auto use) {
-            device const half *x = (device const half *)cache + base;
-            simdgroup_half8x8 b, b2;
-            if (keys == 16 && slot + 16 <= ring) {
-                x += slot * H;
-                EACH(j) {
-                    simdgroup_load(b, x + j * 8, H, ulong2(0), turn);
-                    simdgroup_load(b2, x + 8 * H + j * 8, H, ulong2(0), turn);
-                    use(j, b, b2);
-                }
-            } else EACH(j) {                    // row by row, zeros after the last key
-                uint k = l >> 1, at4 = (l & 1) * 4, row = slot + k < ring ? slot + k : slot + k - ring;
-                *(threadgroup half4 *)(own + k * 8 + at4) = k < keys ? half4(*(device const packed_half4 *)(x + row * H + j * 8 + at4)) : 0;
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                simdgroup_load(b, own, 8, ulong2(0), turn);
-                simdgroup_load(b2, own + 64, 8, ulong2(0), turn);
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                use(j, b, b2);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const float *here = &parts[0][0][c][r];
+    for (uint turn = 0; from < end; from += STEP, turn ^= 1) {
+        // The step in one stretch of the ring? Otherwise lanes read rows, the last key again and again after the end.
+        // One index a lane and constant offsets: for simdgroup_load the compiler computes the address of every block (12 % slower).
+        #define WHOLE(M, x) H8 M = lanes(half2(*(device const packed_half2 *)(x##_here + b * 8 * H + j * 8)));
+        #define ROWS(M, x) H8 M = lanes(half2(*(device const packed_half2 *)(x + (slot + min(b * 8 + r, end - 1 - from)) % ring * H + j * 8 + c)));
+        device const half *keys_here = keys + (slot + r) * H + c, *values_here = values + (slot + r) * H + c;
+        bool whole = from + STEP <= end && slot + STEP <= ring;
+        F8 d[B][2];
+        H8 w[2][B];
+        EACH(b, B) EACH(x, 2) d[b][x] = F8(0);
+        #define SCORES(READ) EACH(j, N) { H8 y[2]; EACH(x, 2) simdgroup_load(y[x], q + j * 128 + x * 8, 16); \
+            EACH(b, B) { READ(k, keys) EACH(x, 2) simdgroup_multiply_accumulate(d[b][x], k, y[x], d[b][x]); } }
+        if (whole) SCORES(WHOLE) else SCORES(ROWS)
+        EACH(b, B) EACH(x, 2) simdgroup_store(d[b][x], &parts[turn][sg][b * 8][x * 8], 16);
+        if (G == 1) simdgroup_barrier(mem_flags::mem_threadgroup); else threadgroup_barrier(mem_flags::mem_threadgroup);
+        // The weights are relative to the largest score so far: when it grows, the sums so far are scaled down.
+        bool all = from + STEP <= pos + 1 && from + a.u5 >= pos + 16;       // every token sees every key
+        EACH(x, 2) {
+            float top = m[x], sum = 0;                      // all scores are powers of 2
+            float2 e[B];
+            EACH(b, B) {
+                e[b] = 0;
+                EACH(g, G) { threadgroup const float *p = here + int(turn * G * STEP * 16); e[b] += float2(p[(g * STEP + b * 8) * 16 + x * 8], p[(g * STEP + b * 8 + 1) * 16 + x * 8]); }
+                e[b] *= scale;
+                if (CAP) e[b] = cap * tanh(e[b] / cap);
             }
-        };
-        simdgroup_float8x8 d = simdgroup_float8x8(0), d2 = simdgroup_float8x8(0);
-        cached(a.p1, true, [&](uint j, thread simdgroup_half8x8 &k, thread simdgroup_half8x8 &k2) {
-            simdgroup_multiply_accumulate(d, q[j], k, d);
-            simdgroup_multiply_accumulate(d2, q[j], k2, d2);
-        });
-        simdgroup_store(d, scores + sg * 128, 16);
-        simdgroup_store(d2, scores + sg * 128 + 8, 16);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {                          // softmax: 8 tokens x 16 keys, 4 keys per lane
-            uint n = (l & 3) * 4, pos = a.u1 + tok + r;
-            uint4 key = from + i + n + uint4(0, 1, 2, 3);
-            threadgroup const float4 *x = (threadgroup const float4 *)(scores + r * 16 + n);
-            float4 e = (x[0] + x[32] + x[64] + x[96]) * scale;
-            if (CAP) e = cap * tanh(e / cap);
-            e = select(float4(-1e30f), e, key < from + i + keys && key <= pos && key + a.u5 > pos);
-            float top = max(m, quad_max(max(max(e.x, e.y), max(e.z, e.w)))), shrink = m > -1e29f ? exp(m - top) : 0;
-            bool any = simd_any(m > -1e29f && top > m);
-            if (l == 0) grown[0] = any;
-            down[r * 8 + c] = c == r ? shrink : 0; down[r * 8 + c + 1] = c + 1 == r ? shrink : 0;
-            m = top;
-            e = select(exp(e - m), 0, e <= -1e29f);
-            s = s * shrink + quad_sum(dot(e, 1));
-            *(threadgroup half4 *)(weights + r * 16 + n) = half4(e);
+            if (!all) EACH(b, B) {
+                uint2 key = from + b * 8 + c + uint2(0, 1);
+                e[b] = select(float2(-1e30f), e[b], key < end && key <= pos + x * 8 + r && key + a.u5 > pos + x * 8 + r);
+            }
+            EACH(b, B) top = max(top, max(e[b].x, e[b].y));
+            top = row_max(top);
+            EACH(b, B) { e[b] = fast::exp2(e[b] - top); w[x][b] = lanes(half2(e[b])); sum += e[b].x + e[b].y; }
+            float down = fast::exp2(m[x] - top);
+            if (simd_any(m[x] < top)) EACH(j, N) o[x][j] = lanes(lane(o[x][j]) * down);
+            m[x] = top;
+            s[x] = s[x] * down + sum;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);        // nobody writes what the others read below before the next one
-        if (grown[0]) { simdgroup_load(f, down, 8); EACH(j) simdgroup_multiply(o[j], f, o[j]); }
-        simdgroup_half8x8 w, w2;
-        simdgroup_load(w, weights, 16);
-        simdgroup_load(w2, weights + 8, 16);
-        cached(a.p2, false, [&](uint j, thread simdgroup_half8x8 &v, thread simdgroup_half8x8 &v2) {
-            simdgroup_multiply_accumulate(o[j], w, v, o[j]);
-            simdgroup_multiply_accumulate(o[j], w2, v2, o[j]);
-        });
-        slot = slot + 16 < ring ? slot + 16 : slot + 16 - ring;
+        #define MIX(READ) EACH(j, N) EACH(b, B) { READ(v, values) EACH(x, 2) simdgroup_multiply_accumulate(o[x][j], w[x][b], v, o[x][j]); }
+        if (whole) MIX(WHOLE) else MIX(ROWS)
+        slot += STEP; while (slot >= ring) slot -= ring;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0 && c == 0) down[r] = s > 0 ? 1 / s : 0;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inverse = down[r];
-    threadgroup float *x = scores + sg * 128;
-    EACH(j) {
-        simdgroup_store(o[j], x, 8);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        if (tok + r < tokens) {
-            uint at2 = mine + j * 8 + c;
-            float2 v = float2(x[r * 8 + c], x[r * 8 + c + 1]) * inverse;
-            if (a.p4) v /= 1 + exp(-*(device const packed_float2 *)((device const float *)a.p4 + ulong(tok + r) * a.u4 + (t.y * 2 + 1) * H + at2));
-            *(device packed_half2 *)((device half *)a.p3 + ulong(tok + r) * a.u4 + t.y * H + at2) = half2(v);
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+    EACH(x, 2) s[x] = row_sum(s[x]);
+    EACH(x, 2) if (tok + x * 8 + r < tokens) EACH(j, N) {
+        ulong row = ulong(tok + x * 8 + r) * a.u4, column = mine + j * 8 + c;
+        float2 v = lane(o[x][j]) / s[x];
+        if (a.p4) v /= 1 + exp(-*(device const packed_float2 *)((device const float *)a.p4 + row + (t.y * 2 + 1) * H + column));
+        *(device packed_half2 *)((device half *)a.p3 + row + t.y * H + column) = half2(v);
     }
 }
-// Numbered 2 N + CAP
-#define PROMPT(n, N, CAP) EXPORT("prompt_" #n, attend_prompt<N, CAP>)
-PROMPT(0, 0, false) PROMPT(4, 2, false) PROMPT(8, 4, false) PROMPT(16, 8, false) PROMPT(32, 16, false)
-PROMPT(1, 0, true)  PROMPT(5, 2, true)  PROMPT(9, 4, true)  PROMPT(17, 8, true)  PROMPT(33, 16, true)
+// Numbered H / 16 + CAP. The shapes are measured (M3): more keys at a time are better until the registers are full.
+#define PROMPT(n, m, N, G, B) EXPORT("prompt_" #n, attend_prompt<N, G, B, false>) EXPORT("prompt_" #m, attend_prompt<N, G, B, true>)
+PROMPT(2, 3, 4, 1, 6)    PROMPT(4, 5, 4, 2, 4)    PROMPT(6, 7, 6, 2, 4)    PROMPT(8, 9, 8, 2, 3)
+PROMPT(10, 11, 10, 2, 2) PROMPT(12, 13, 6, 4, 3)  PROMPT(14, 15, 7, 4, 3)  PROMPT(16, 17, 8, 4, 3)
+PROMPT(18, 19, 9, 4, 2)  PROMPT(20, 21, 10, 4, 2) PROMPT(22, 23, 11, 4, 2) PROMPT(24, 25, 12, 4, 2)
+PROMPT(26, 27, 13, 4, 3) PROMPT(28, 29, 14, 4, 3) PROMPT(30, 31, 15, 4, 2) PROMPT(32, 33, 16, 4, 2)

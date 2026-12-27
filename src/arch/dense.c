@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Transformers without experts: a table of what differs, and one pass that branches on it.
 #include "arch.h"
 #include "mla.h"
@@ -710,7 +714,7 @@ static void attention(actx *c, const dense *d, const layer *l, place *p, int sto
 static void pass(actx *c) {
     arch *a = c->a;
     const dense *d = a->priv;
-    const int64_t w = a->n_embd, n = c->n, want = c->e->want;
+    const int64_t w = a->n_embd, n = c->n, want = c->want;
     place p = {d, d->l, 0};
     for (int64_t i = 0; i < d->n; i++) {
         const layer *l = p.l = &d->l[i];

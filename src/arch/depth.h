@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Attention over the depth: a block reads a mix of the states that earlier blocks left behind and of the current one. The
 // weights come from a query that was learned: softmax of query . (x / rms(x)). Inkling 2, Kimi K3. depth.c
 #pragma once

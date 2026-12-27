@@ -1,7 +1,10 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Muse Spark: gated attention, with RoPE and a window in some layers only, and experts in a narrower space. Each block is
 // normalized and blended into the residual stream with two gains per channel, x = alpha x + beta y / rms(y).
 #include "moe.h"
-#include "vexp.h"
 #include <math.h>
 
 typedef struct {
@@ -90,29 +93,11 @@ static void in_job(actx *c, int64_t t, void *p) {
     k_rmsnorm_eps(x, x, g->l->in_norm, (size_t)g->d->lat, c->a->eps);
 }
 
-// y / rms(y) blended into x, then the norm for the next block, in three passes. n: multiple of 16
-#define FOUR(k) for (int k = 0; k < 4; k++)
-static float inverse_rms(const float32x4_t *s, int64_t n, float eps) { return 1.0f / sqrtf(vaddvq_f32(vaddq_f32(vaddq_f32(s[0], s[1]), vaddq_f32(s[2], s[3]))) / (float)n + eps); }
+// y / rms(y) blended into x, then the norm for the next block. n: multiple of 16
 static void blend(float *x, float *y, const float *scale, const float *alpha, const float *beta, const float *norm, float *out, int64_t n, float post_eps, float eps) {
-    float32x4_t s[4] = {vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0)}, u[4] = {s[0], s[0], s[0], s[0]};
-    for (int64_t i = 0; i < n; i += 16) {
-        float32x4x4_t v = vld1q_f32_x4(y + i);
-        if (scale) { float32x4x4_t m = vld1q_f32_x4(scale + i); FOUR(k) v.val[k] = vmulq_f32(v.val[k], m.val[k]); vst1q_f32_x4(y + i, v); }
-        FOUR(k) s[k] = vfmaq_f32(s[k], v.val[k], v.val[k]);
-    }
-    float r = inverse_rms(s, n, post_eps);
-    for (int64_t i = 0; i < n; i += 16) {
-        float32x4x4_t v = vld1q_f32_x4(x + i), a = vld1q_f32_x4(alpha + i), b = vld1q_f32_x4(beta + i), z = vld1q_f32_x4(y + i);
-        FOUR(k) { v.val[k] = vfmaq_f32(vmulq_f32(v.val[k], a.val[k]), vmulq_n_f32(z.val[k], r), b.val[k]); u[k] = vfmaq_f32(u[k], v.val[k], v.val[k]); }
-        vst1q_f32_x4(x + i, v);
-    }
-    if (!norm) return;
-    r = inverse_rms(u, n, eps);
-    for (int64_t i = 0; i < n; i += 16) {
-        float32x4x4_t v = vld1q_f32_x4(x + i), m = vld1q_f32_x4(norm + i);
-        FOUR(k) v.val[k] = vmulq_f32(vmulq_n_f32(v.val[k], r), m.val[k]);
-        vst1q_f32_x4(out + i, v);
-    }
+    float s = scale ? k_mulv_squares(y, scale, (size_t)n) : k_dotf(y, y, (size_t)n);
+    s = k_blend_squares(x, y, (size_t)n, alpha, beta, 1.0f / sqrtf(s / (float)n + post_eps));
+    if (norm) k_mul_scale(out, x, norm, (size_t)n, 1.0f / sqrtf(s / (float)n + eps));
 }
 static void blend_job(actx *c, int64_t t, void *p) {
     const arg *g = p;

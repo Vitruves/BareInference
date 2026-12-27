@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // DeepSeek V4 and V4.1. All heads of queries share one head of keys, which are the values too, and which the result turns back.
 // A layer reads the last window tokens as they are, and everything before in compressed rows: 4 or 128 tokens (V4.1: 2 or 1)
 // pooled to one row by a softmax over the tokens, for each column of its own. Of the many rows of the fine kinds an indexer picks

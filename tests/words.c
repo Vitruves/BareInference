@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // The tokenizer against llama.cpp: build/words VOCAB.gguf... [rounds=N]. Needs files with a BPE or SentencePiece vocabulary; weights are not read.
 // Every text of FILE.inp (as in llama.cpp/models) and random mixes of awkward pieces must give the same ids.
 #include "bare.h"

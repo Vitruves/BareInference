@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Assembly <-> Metal bridge: objc_msgSend straight from assembly, no Objective-C.
 //
 // The GPU works on the memory the NEON code uses (KV cache, rope table, 2-bit screen, logits), so a
@@ -98,6 +102,8 @@ family_names:                               // order of P_*, 16 bytes each
     .asciz  "delta_out"
     .p2align 4
     .asciz  "mvn_%d"
+    .p2align 4
+    .asciz  "mm64_%d"
     .p2align 4
 .zerofill __DATA,__bss,pipelines,(P_FAMILIES * 64 * 8),4
 .text
@@ -355,7 +361,6 @@ make_pipeline:
     mov     x29, sp
     stp     x21, x22, [sp, #16]
     mov     x21, x0
-    str     xzr, [x29, #80]                 // thread-local NSError *err = nil
     sub     sp, sp, #16
     and     x9, x0, #63
     str     x9, [sp]                        // variadic
@@ -377,10 +382,9 @@ make_pipeline:
     add     x1, x29, #32
     cmp     x0, #0
     FAIL_IF eq, "the GPU kernel %s does not exist"
-    mov     x2, x0
-    add     x3, x29, #80
+    mov     x1, x0
     ldr     x0, [x19, #G_DEVICE]
-    MSG     S_PIPELINE
+    bl      _metal_pipeline
     add     x1, x29, #32
     cmp     x0, #0
     FAIL_IF eq, "Metal cannot make the GPU kernel %s"

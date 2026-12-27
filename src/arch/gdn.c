@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Gated Delta Net, the linear attention of Qwen3-Next and Qwen3.5: a matrix S of 128 x 128 per head that learns v for k,
 // S = g S, S += b (v - S k) k', out = S q.
 #include "recur.h"
@@ -38,6 +42,11 @@ void gdn_reset(const gdn *g) {
     memset(g->conv.hist, 0, (size_t)((g->conv.taps - 1) * g->conv.ch) * 4);
 }
 
+void gdn_guesses(gdn *g) {
+    g->late = a_alloc((size_t)g->vh * sizeof *g->late);
+    g->conv.late = a_alloc((size_t)((g->conv.taps - 1) * g->conv.ch) * 4);
+}
+
 void gdn_in(actx *c, const gdn *g, const rbuf *b) {
     if (g->all.w) a_mulp(c, &g->all, b->in, b->is);
     else { a_mulp(c, &g->qkv, b->in, b->is); a_mulp(c, &g->z, b->in + g->conv.ch, b->is); }
@@ -52,24 +61,30 @@ static int64_t k_at(const gdn *g, int64_t h) { return g->legacy & 1 ? q_at(g, h)
 static int64_t v_at(const gdn *g, int64_t h) { return g->legacy & 1 ? q_at(g, h / per(g)) + (2 + h % per(g)) * g->d : (2 * g->kh + h) * g->d; }
 static int64_t z_at(const gdn *g, int64_t h) { return g->legacy & 1 ? v_at(g, h) + per(g) * g->d : g->conv.ch + h * g->d; }
 
+#define TAKE(c)  ((c)->a->mtp.take && (c)->pos == (c)->e->pos)           // the token before this pass was a guess, and right: its part of a state comes first
+#define LEAVE(c) ((c)->a->mtp.unsure != 0)                              // the last one of this pass is a guess
 static void keys_job(actx *c, int64_t j, void *p) {                     // a head of queries and keys, or the gates
     const gdn_arg *a = p;
     const gdn *g = a->g;
     float *in = a->b->in;
     int64_t s = a->b->is, vh = g->vh, r = per(g);
     if (j == g->kh) {
-        for (int64_t t = 0; t < c->n; t++) for (int64_t h = 0; h < vh; h++) {
+        for (int64_t t = 0; t < c->n; t++) {
             const float *f = in + t * s + g->b_at;
-            float vb = g->legacy & 2 ? f[h / r * 2 * r + h % r] : f[h], va = g->legacy & 2 ? f[h / r * 2 * r + r + h % r] : f[vh + h];
-            float *o = a->b->aux + t * a->b->as;
-            o[h] = expf(softplusf(va + g->dt[h]) * g->decay[h]);
-            o[vh + h] = 1.0f / (1.0f + expf(-vb));
+            float *o = a->b->aux + t * a->b->as, mix[2 * vh];
+            if (g->legacy & 2) {                                        // b and a of a head of keys side by side
+                for (int64_t h = 0; h < vh; h++) { mix[h] = f[h / r * 2 * r + h % r]; mix[vh + h] = f[h / r * 2 * r + r + h % r]; }
+                f = mix;
+            }
+            k_decays(o, f + vh, g->dt, g->decay, (size_t)vh);
+            memcpy(o + vh, f, (size_t)vh * 4);
+            k_sigmoid(o + vh, (size_t)vh);
         }
         return;
     }
     for (int i = 0; i < 2; i++) {
         float *x = in + (i ? k_at(g, j) : q_at(g, j));
-        tconv_run(&g->conv, ((i ? g->kh : 0) + j) * g->d, g->d, x, s, c->n, 1);
+        tconv_step(&g->conv, ((i ? g->kh : 0) + j) * g->d, g->d, x, s, c->n, 1, TAKE(c), LEAVE(c));
         for (int64_t t = 0; t < c->n; t++) k_scale(x + t * s, (size_t)g->d, 1.0f / sqrtf(k_dotf(x + t * s, x + t * s, (size_t)g->d) + g->eps));
     }
 }
@@ -80,9 +95,12 @@ static void head_job(actx *c, int64_t h, void *p) {
     float *in = a->b->in, *v = in + v_at(g, h), *z = in + z_at(g, h), *out = a->b->mid + h * d;
     int64_t kh = g->near ? h / per(g) : h % g->kh;
     const float *f = a->b->aux + h;
-    tconv_run(&g->conv, (2 * g->kh + h) * d, d, v, s, c->n, 1);
-    k_delta_one(&(delta){.state = g->s + h * d * d, .y = out, .d = d, .q = in + q_at(g, kh), .k = in + k_at(g, kh), .v = v, .beta = f + g->vh,
-                         .s = s, .bs = a->b->as, .ys = a->b->ms, .scale = 1.0f / sqrtf((float)d)}, f, a->b->as, c->n);
+    tconv_step(&g->conv, (2 * g->kh + h) * d, d, v, s, c->n, 1, TAKE(c), LEAVE(c));
+    delta one = {.state = g->s + h * d * d, .y = out, .d = d, .q = in + q_at(g, kh), .k = in + k_at(g, kh), .v = v, .beta = f + g->vh,
+                 .s = s, .bs = a->b->as, .ys = a->b->ms, .scale = 1.0f / sqrtf((float)d)};
+    int few = g->late && c->n <= FEW_TOKENS;                            // also without a guess: then the bits do not depend on the passes
+    if (few || TAKE(c)) k_delta_late(&one, f, a->b->as, few ? c->n : 0, &g->late[h], TAKE(c), LEAVE(c));
+    if (!few) k_delta_one(&one, f, a->b->as, c->n);
     for (int64_t t = 0; t < c->n; t++) {
         float *y = out + t * a->b->ms;
         k_rmsnorm_eps(y, y, g->norm, (size_t)d, c->a->eps);
@@ -93,6 +111,7 @@ static void head_job(actx *c, int64_t h, void *p) {
 }
 void gdn_out(actx *c, const gdn *g, const rbuf *b, float *y) {
     gdn_arg a = {g, b};
+    a_ahead(c, &g->out);
     a_for(c, g->kh + 1, keys_job, &a);
     a_for(c, g->vh, head_job, &a);
     a_mul(c, &g->out, b->mid, b->ms, y, c->a->n_embd);
@@ -153,17 +172,16 @@ static void kda_job(actx *c, int64_t h, void *p) {
     int64_t s = a->b->is, n = g->inner, d = g->d, at = h * d;
     int raon = g->more.w != NULL;
     float *q0 = a->b->in + at, *beta0 = a->b->in + 5 * n + h, *y0 = a->b->mid + at, eps = c->a->eps;
-    float32x4_t A = vdupq_n_f32(raon || g->minus ? -g->a[h] : g->a[h]), low = vdupq_n_f32(g->lower);        // Raon keeps -exp in the file
+    float A = raon || g->minus ? -g->a[h] : g->a[h];                    // Raon keeps -exp in the file
     for (int i = 0; i < 3; i++) tconv_run(&g->conv[i], at, d, q0 + i * n, s, c->n, 1);
     for (int64_t t = 0; t < c->n; t++) {
         float *q = q0 + t * s, *k = q + n, *v = k + n, *f = v + 2 * n, *beta = beta0 + t * s;
         float qq = k_dotf(q, q, (size_t)d), kk = k_dotf(k, k, (size_t)d);
         k_scale(q, (size_t)d, 1.0f / (raon ? fmaxf(sqrtf(qq), 1e-6f) : sqrtf(qq + g->unit_eps)));
         k_scale(k, (size_t)d, 1.0f / (raon ? fmaxf(sqrtf(kk), 1e-6f) : sqrtf(kk + g->unit_eps)));
-        for (int64_t i = 0; i < d; i += 4) {
-            float32x4_t x = vaddq_f32(vld1q_f32(f + i), vld1q_f32(g->dt + at + i));
-            vst1q_f32(f + i, v_exp(g->lower < 0 ? vmulq_f32(low, v_sigmoid(vmulq_f32(x, A))) : raon ? vnegq_f32(v_softplus(vmulq_f32(x, A))) : vmulq_f32(v_softplus(x), A)));
-        }
+        if (g->lower < 0) k_decay_above(f, g->dt + at, (size_t)d, A, g->lower);
+        else if (raon) k_decay_unit(f, g->dt + at, (size_t)d, A);
+        else k_decay_softplus(f, g->dt + at, (size_t)d, A);
         if (raon) k_scale(v, (size_t)d, (1.0f + expf(-*beta)) / (1.0f + expf(-*beta - beta[A_STRIDE(g->h)])));
         *beta = 1.0f / (1.0f + expf(-*beta));
     }

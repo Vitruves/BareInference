@@ -1,5 +1,9 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // PyTorch and MLX models -> the directory of a GGUF file in memory, whose tensors are read from the original files.
-// Supported: Llama, Mistral, Qwen2, Qwen3, Gemma 1 to 3 (text) and Phi-3, whole or quantized by MLX.
+// Supported: Llama, Mistral, Qwen2, Qwen3, Qwen3.5 (text), Gemma 1 to 3 (text) and Phi-3, whole or quantized by MLX.
 // MLX has w = scale * code + bias for groups of 32, 64 or 128 columns. Q4_1 and Q5_1 have the same for 32 columns, so that codes
 // of 2 to 5 bits are taken over as they are; those of 6 and 8 bits are rounded to Q8_0.
 #include "hub.h"
@@ -15,7 +19,14 @@
 
 // ---------------------------------------------------------------- rows
 
+static int64_t from_head(const source *s, int64_t i) {                  // i counts from the first head
+    int64_t h = i / s->size;
+    return (h % s->keys * (s->values / s->keys) + h / s->keys) * s->size + i % s->size;
+}
+static int64_t from_col(const source *s, int64_t c) { return s->keys && s->first < 0 ? from_head(s, c) : c; }
+
 static int64_t from_row(const source *s, int64_t r) {
+    if (s->keys && s->first >= 0 && r >= s->first) return s->first + from_head(s, r - s->first);
     if (!s->heads) return r;
     int64_t head = s->rows / s->heads, at = r % head;
     return r - at + at % 2 * (head / 2) + at / 2;
@@ -32,7 +43,10 @@ static void codes(const source *s, const uint8_t *row, int64_t c, uint8_t q[32])
 
 static void floats(const source *s, int64_t r, float *x) {
     if (!s->bits) {
-        bare_dequant_row(s->type, s->data + r * s->row, s->cols, x);
+        int turn = s->keys && s->first < 0;
+        float *y = turn ? x + s->cols : x;                                                  // the caller has room
+        bare_dequant_row(s->type, s->data + r * s->row, s->cols, y);
+        for (int64_t c = 0; turn && c < s->cols; c += s->size) memcpy(x + c, y + from_col(s, c), (size_t)s->size * 4);
         if (s->plus != 0) for (int64_t c = 0; c < s->cols; c++) x[c] += s->plus;
         return;
     }
@@ -42,8 +56,9 @@ static void floats(const source *s, int64_t r, float *x) {
     bare_dequant_row(s->side, s->biases + r * each, groups, m);
     for (int64_t c = 0; c < s->cols; c += 32) {
         uint8_t q[32];
-        codes(s, s->data + r * s->row, c, q);
-        for (int i = 0; i < 32; i++) x[c + i] = d[c / s->group] * q[i] + m[c / s->group];
+        int64_t at = from_col(s, c);
+        codes(s, s->data + r * s->row, at, q);
+        for (int i = 0; i < 32; i++) x[c + i] = d[at / s->group] * q[i] + m[at / s->group];
     }
 }
 
@@ -51,7 +66,11 @@ static void half(uint8_t *p, float v) { __fp16 h = (__fp16)v; memcpy(p, &h, 2); 
 
 void source_row(const source *s, int64_t r, int64_t type, uint8_t *out) {
     r = from_row(s, r);
-    if (!s->bits && type == s->type && s->plus == 0) { memcpy(out, s->data + r * s->row, (size_t)s->row); return; }
+    if (!s->bits && type == s->type && s->plus == 0) {
+        int64_t step = s->keys && s->first < 0 ? s->size : s->cols, each = s->row / s->cols;    // F32, F16 or BF16
+        for (int64_t c = 0; c < s->cols; c += step) memcpy(out + c * each, s->data + r * s->row + from_col(s, c) * each, (size_t)(step * each));
+        return;
+    }
     float *x = malloc((size_t)s->cols * 12);
     if (!x) bare_fail("out of memory", 0, 0);
     floats(s, r, x);
@@ -59,9 +78,10 @@ void source_row(const source *s, int64_t r, int64_t type, uint8_t *out) {
     else if (type == TYPE_Q8_0) k_quant_q8_row(x, s->cols, out);
     else if (!s->bits || s->bits > (type == TYPE_Q4_1 ? 4 : 5) || (type != TYPE_Q4_1 && type != TYPE_Q5_1)) bare_fail("internal: no rows of type %lld", type, 0);
     else for (int64_t c = 0; c < s->cols; c += 32) {                                        // the codes as they are
-        float d = x[s->cols + c / s->group], m = x[s->cols + s->cols / s->group + c / s->group];
+        int64_t at = from_col(s, c);
+        float d = x[s->cols + at / s->group], m = x[s->cols + s->cols / s->group + at / s->group];
         uint8_t q[32], *o = out + c / 32 * bare_type_row_bytes(type, 32);
-        codes(s, s->data + r * s->row, c, q);
+        codes(s, s->data + r * s->row, at, q);
         half(o, d); half(o + 2, m);
         uint8_t *low = o + 4;
         if (type == TYPE_Q5_1) {
@@ -104,13 +124,14 @@ static void key_array(buffer *b, const char *k, uint32_t type, uint64_t n) { key
 
 // ---------------------------------------------------------------- config.json
 
-enum { NORMS_LESS_ONE = 1, POST_NORMS = 2, SWAP_HALVES = 4 };           // how Gemma stores norms; more of them; see source.heads
+enum { NORMS_LESS_ONE = 1, POST_NORMS = 2, SWAP_HALVES = 4, GATED_DELTA = 8 };          // how Gemma stores norms; more of them; see source.heads; the recurrent layers of Qwen3.5
 static const struct { const char *type, *arch; int flags; } kinds[] = {
     {"llama", "llama", SWAP_HALVES}, {"mistral", "llama", SWAP_HALVES}, {"qwen2", "qwen2", 0}, {"qwen3", "qwen3", 0}, {"phi3", "phi3", 0},
     {"gemma", "gemma", NORMS_LESS_ONE}, {"gemma2", "gemma2", NORMS_LESS_ONE | POST_NORMS},
-    {"gemma3_text", "gemma3", NORMS_LESS_ONE | POST_NORMS}, {"gemma3", "gemma3", NORMS_LESS_ONE | POST_NORMS}};
+    {"gemma3_text", "gemma3", NORMS_LESS_ONE | POST_NORMS}, {"gemma3", "gemma3", NORMS_LESS_ONE | POST_NORMS},
+    {"qwen3_5_text", "qwen35", NORMS_LESS_ONE | GATED_DELTA}, {"qwen3_5", "qwen35", NORMS_LESS_ONE | GATED_DELTA}};
 
-typedef struct { int flags; int64_t layers, heads, kv, head, turned; float *stretch; } shape;      // stretch: for turned / 2 rope wavelengths, or NULL
+typedef struct { int flags; int64_t layers, heads, kv, head, turned, keys, values, size; float *stretch; } shape;  // keys, values, size: heads of the recurrent layers; stretch: for turned / 2 rope wavelengths, or NULL
 
 static void read_rope(buffer *b, const json *c, shape *s) {
     const json *rope = json_get(c, "rope_parameters"), *local = json_get(rope, "sliding_attention"), *scaling;
@@ -141,8 +162,8 @@ static shape read_config(buffer *b, const json *c, const char *folder) {
     const char *type = json_text(c, "model_type");
     size_t k = 0, n = sizeof kinds / sizeof *kinds;
     while (k < n && !(type && !strcmp(type, kinds[k].type))) k++;
-    if (k == n) bare_fail("%s: models of type %s are not supported here (llama, mistral, qwen2, qwen3, gemma, gemma2, gemma3, phi3); a GGUF file may be", (int64_t)folder, (int64_t)(type ? type : "?"));
-    if (!strcmp(type, "gemma3") && json_get(c, "text_config")) c = json_get(c, "text_config");
+    if (k == n) bare_fail("%s: models of type %s are not supported here (llama, mistral, qwen2, qwen3, qwen3_5, gemma, gemma2, gemma3, phi3); a GGUF file may be", (int64_t)folder, (int64_t)(type ? type : "?"));
+    if ((!strcmp(type, "gemma3") || !strcmp(type, "qwen3_5")) && json_get(c, "text_config")) c = json_get(c, "text_config");
     arch = kinds[k].arch;
     shape s = {.flags = kinds[k].flags};
     int64_t gemma3 = !strcmp(arch, "gemma3"), width = json_int(c, "hidden_size", 0);
@@ -183,6 +204,18 @@ static shape read_config(buffer *b, const json *c, const char *folder) {
             if (types) near = t && t->kind == J_STRING && !strcmp(t->s, "sliding_attention");
             put(b, &near, 1);
         }
+    }
+    if (s.flags & GATED_DELTA) {
+        int64_t keys = json_int(c, "linear_num_key_heads", 0), values = json_int(c, "linear_num_value_heads", 0), size = json_int(c, "linear_key_head_dim", 0);
+        if (keys < 1 || size < 1 || values < keys || values % keys || size != json_int(c, "linear_value_head_dim", 0))
+            bare_fail("%s: recurrent layers with these key and value heads are not supported", (int64_t)folder, 0);
+        s.keys = keys; s.values = values; s.size = size;
+        key_int(b, "%.ssm.conv_kernel", json_int(c, "linear_conv_kernel_dim", 4));
+        key_int(b, "%.ssm.state_size", size);
+        key_int(b, "%.ssm.group_count", keys);
+        key_int(b, "%.ssm.time_step_rank", values);
+        key_int(b, "%.ssm.inner_size", values * size);
+        key_int(b, "%.full_attention_interval", json_int(c, "full_attention_interval", 4));
     }
     read_rope(b, c, &s);
     const json *g = json_file(folder, "generation_config.json");
@@ -297,13 +330,14 @@ static int rename_tensor(const char *in, char out[80], int flags) {
     static const struct { const char *from, *to; } parts[] = {
         {"self_attn.q_proj", "attn_q"}, {"self_attn.k_proj", "attn_k"}, {"self_attn.v_proj", "attn_v"}, {"self_attn.o_proj", "attn_output"}, {"self_attn.qkv_proj", "attn_qkv"},
         {"self_attn.q_norm", "attn_q_norm"}, {"self_attn.k_norm", "attn_k_norm"}, {"mlp.gate_proj", "ffn_gate"}, {"mlp.up_proj", "ffn_up"}, {"mlp.down_proj", "ffn_down"},
-        {"mlp.gate_up_proj", "ffn_up"}, {"input_layernorm", "attn_norm"}, {"pre_feedforward_layernorm", "ffn_norm"}, {"post_feedforward_layernorm", "post_ffw_norm"}};
+        {"linear_attn.in_proj_qkv", "attn_qkv"}, {"linear_attn.in_proj_z", "attn_gate"}, {"linear_attn.in_proj_a", "ssm_alpha"}, {"linear_attn.in_proj_b", "ssm_beta"},
+        {"linear_attn.out_proj", "ssm_out"}, {"linear_attn.conv1d", "ssm_conv1d"}, {"linear_attn.norm", "ssm_norm"}, {"mlp.gate_up_proj", "ffn_up"}, {"input_layernorm", "attn_norm"}, {"pre_feedforward_layernorm", "ffn_norm"}, {"post_feedforward_layernorm", "post_ffw_norm"}};
     static const char *const skipped[] = {"vision_", "visual.", "multi_modal_projector.", "audio_", "rotary_emb.", "embed_vision."};
     for (size_t i = 0; i < sizeof skipped / sizeof *skipped; i++) if (strstr(in, skipped[i])) return 0;
     if (!strncmp(in, "language_model.", 15)) in += 15;
     if (!strncmp(in, "model.", 6)) in += 6;
     if (!strncmp(in, "language_model.", 15)) in += 15;
-    if (strstr(in, ".rotary_emb.")) return 0;
+    if (strstr(in, ".rotary_emb.") || !strncmp(in, "mtp.", 4)) return 0;          // mtp: predicts further tokens
     if (!strcmp(in, "embed_tokens.weight")) return strcpy(out, "token_embd.weight"), 1;
     if (!strcmp(in, "norm.weight")) return strcpy(out, "output_norm.weight"), 1;
     if (!strcmp(in, "lm_head.weight")) return strcpy(out, "output.weight"), 1;
@@ -312,6 +346,8 @@ static int rename_tensor(const char *in, char out[80], int flags) {
     long l = strtol(in + 7, &rest, 10);
     if (rest == in + 7 || *rest != '.' || l < 0 || l > 9999) return -1;
     const char *dot = strrchr(++rest, '.');
+    if (!strcmp(rest, "linear_attn.A_log")) return snprintf(out, 80, "blk.%ld.ssm_a", l), 1;
+    if (!strcmp(rest, "linear_attn.dt_bias")) return snprintf(out, 80, "blk.%ld.ssm_dt.bias", l), 1;
     if (!dot || (strcmp(dot, ".weight") && strcmp(dot, ".bias"))) return -1;
     size_t n = (size_t)(dot - rest);
     const char *to = n == 24 && !memcmp(rest, "post_attention_layernorm", n) ? (flags & POST_NORMS ? "post_attention_norm" : "ffn_norm") : NULL;
@@ -319,6 +355,20 @@ static int rename_tensor(const char *in, char out[80], int flags) {
     if (!to) return -1;
     snprintf(out, 80, "blk.%ld.%s%s", l, to, dot);
     return 1;
+}
+
+// With more value heads than key heads, those that share a key head stand together in PyTorch; in GGUF, the engine's order, they go round the key heads
+static void turn_heads(source *o, const char *name, const shape *s, int vector) {
+    if (s->values == s->keys) return;
+    if (strstr(name, ".attn_qkv.") || strstr(name, ".ssm_conv1d.")) o->first = 2 * s->keys * s->size, o->size = s->size;
+    else if (strstr(name, ".attn_gate.")) o->size = s->size;
+    else if (strstr(name, ".ssm_out.")) o->first = -1, o->size = s->size;
+    else if (strstr(name, ".ssm_alpha.") || strstr(name, ".ssm_beta.")) o->size = 1;
+    else if (vector && (strstr(name, ".ssm_a") || strstr(name, ".ssm_dt."))) o->first = -1, o->size = 1;
+    else return;
+    o->keys = s->keys; o->values = s->values;
+    if ((o->first < 0 ? o->cols : o->rows - o->first) != o->values * o->size || (vector && o->first >= 0) || (o->bits && o->first < 0 && o->size % o->group))
+        bare_fail("%s does not match the number of heads", (int64_t)name, 0);
 }
 
 static const weight *beside(const weights *all, const char *name, const char *end) {       // x.weight -> x.scales
@@ -371,12 +421,21 @@ void hub_open(gfile *f, const char *folder, int64_t mode) {
         if (known < 0) bare_fail("%s: this engine has no place for it", (int64_t)w->name, 0);
         source *o = &from[n];
         if (w->type == TYPE_CODES) *o = quantized(&all, w, config);
+        else if (w->type >= 0 && w->nd == 3 && w->shape[1] == 1) *o = (source){.data = w->data, .type = w->type, .cols = w->shape[2], .rows = w->shape[0]};      // one filter per channel
         else if (w->type < 0 || w->nd < 1 || w->nd > 2) bare_fail("%s is not a plain matrix or vector of F32, F16 or BF16", (int64_t)w->name, 0);
         else *o = (source){.data = w->data, .type = w->type, .cols = w->shape[w->nd - 1], .rows = w->nd > 1 ? w->shape[0] : 1};
         if (o->cols < 1 || o->rows < 1) bare_fail("%s is empty", (int64_t)w->name, 0);
         if (!o->bits) o->row = bare_type_row_bytes(o->type, o->cols);
         int vector = w->nd == 1, layer = !strncmp(name, "blk.", 4);
-        if (vector && s.flags & NORMS_LESS_ONE && strstr(name, "norm")) o->plus = 1;
+        if (vector && s.flags & NORMS_LESS_ONE && strstr(name, "norm") && !strstr(name, "ssm_norm")) o->plus = 1;
+        if (s.flags & GATED_DELTA) turn_heads(o, name, &s, vector);
+        if (strstr(name, ".ssm_a") && vector) {                         // from its logarithm
+            float *a = malloc((size_t)o->cols * 4);
+            if (!a) bare_fail("out of memory", 0, 0);
+            source_row(o, 0, TYPE_F32, (uint8_t *)a);
+            for (int64_t k = 0; k < o->cols; k++) a[k] = -expf(a[k]);
+            *o = (source){.data = (const uint8_t *)a, .type = TYPE_F32, .cols = o->cols, .rows = 1, .row = o->cols * 4};
+        }
         if (s.flags & SWAP_HALVES && (strstr(name, ".attn_q.") || strstr(name, ".attn_k."))) {
             o->heads = strstr(name, ".attn_q.") ? s.heads : s.kv;
             if (vector) bare_fail("%s: biases of attention are not supported in Llama models", (int64_t)w->name, 0);
@@ -388,7 +447,7 @@ void hub_open(gfile *f, const char *folder, int64_t mode) {
             int64_t keeps = o->bits < 5 ? TYPE_Q4_1 : o->bits == 5 ? TYPE_Q5_1 : TYPE_Q8_0;
             int same = mode == PACK_AUTO || mode == (o->bits < 5 ? PACK_B4A : o->bits == 5 ? PACK_B5 : PACK_B8);
             type = same || !layer ? keeps : TYPE_F32;
-        } else if (vector) type = TYPE_F32;
+        } else if (vector || w->nd == 3) type = TYPE_F32;
         else if (!layer && mode != PACK_AUTO && mode != PACK_B16 && o->cols % 32 == 0) type = TYPE_Q8_0;   // embeddings with small layers
         if (!strcmp(name, "token_embd.weight")) words = o->rows;
         puts_(&dir, name, strlen(name));

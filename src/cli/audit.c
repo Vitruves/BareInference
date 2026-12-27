@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // bare audit: is this program right on this computer, is this file whole.
 // The program: the ten tile formats, on the CPU and on the GPU, against the same products in double precision.
 // A file: its directory, then every weight, decoded. A .bare file has no checksum: a weight that was changed into another
@@ -48,7 +52,10 @@ static const struct { int64_t type; dot_kernel *dot; wide_kernel *wide; mm_kerne
     {TYPE_B5, k_b5_dot_32x1, NULL, k_b5_mm_32x8, 1},    {TYPE_B6, k_b6_dot_32x1, NULL, k_b6_mm_32x8, 0},
     {TYPE_B8, NULL, k_b8_dot_32x1, k_b8_mm_32x8, 0},    {TYPE_B16, NULL, k_b16_dot_32x1, k_b16_mm_32x8, 0},
     {TYPE_BP4, k_bp4_dot_32x1, NULL, k_bp4_mm_32x8, 0}, {TYPE_VQ2, k_vq2_dot_32x1, NULL, k_vq2_mm_32x8, 0},
-    {TYPE_VQ3, k_vq3_dot_32x1, NULL, k_vq3_mm_32x8, 0}};
+    {TYPE_VQ3, k_vq3_dot_32x1, NULL, k_vq3_mm_32x8, 0},
+    {TYPE_B4S, k_b4s_dot_32x1, NULL, k_b4s_mm_32x8, 0}, {TYPE_B4AS, k_b4as_dot_32x1, NULL, k_b4as_mm_32x8, 1},
+    {TYPE_VQ2S, k_vq2s_dot_32x1, NULL, k_vq2s_mm_32x8, 0}, {TYPE_VQ3S, k_vq3s_dot_32x1, NULL, k_vq3s_mm_32x8, 0},
+    {TYPE_B12, NULL, k_b12_dot_32x1, k_b12_mm_32x8, 0}};
 enum { N_TILES = sizeof tiles / sizeof *tiles };
 
 static uint64_t audit_seed = 0x517cc1b727220a95ULL;
@@ -60,7 +67,8 @@ static double chance(void) {
 }
 
 static void random_tiles(int k, uint8_t *w, float *full) {
-    int64_t row = bare_type_row_bytes(tiles[k].type, COLS), block = row * 32 / NB;
+    int64_t nblk = is_bare_v3_tile(tiles[k].type) ? (COLS / 128) : NB;
+    int64_t row = bare_type_row_bytes(tiles[k].type, COLS), block = row * 32 / nblk;
     k_aes_fill(w, (size_t)(row * 32 * TILES), audit_seed += 0x10001ULL);    // FEAT_AES hardware CTR (57.6 GB/s)
     if (tiles[k].type == TYPE_BP4) {
         for (int t = 0; t < TILES; t++) {
@@ -72,7 +80,7 @@ static void random_tiles(int k, uint8_t *w, float *full) {
         }
         return;
     }
-    for (int64_t b = 0; b < NB * TILES; b++) {
+    for (int64_t b = 0; b < nblk * TILES; b++) {
         __fp16 *h = (__fp16 *)(w + b * block);
         if (tiles[k].type == TYPE_B16) for (int i = 0; i < 1024; i++) h[i] = (__fp16)chance();
         else for (int r = 0; r < 32; r++) { h[r] = (__fp16)(0.01 * chance()); if (tiles[k].affine) h[32 + r] = (__fp16)(0.1 * chance()); }
@@ -94,7 +102,7 @@ static double error(const float *full, const float *x, const float *out, int64_t
 }
 
 static void verdict(const char *what, const double *worst, const char *extra) {
-    char good[128] = "", wrong[256] = "";
+    char good[256] = "", wrong[256] = "";
     double most = 0;
     for (int k = 0; k < N_TILES; k++) {
         const char *name = cli_type(tiles[k].type);
@@ -112,36 +120,44 @@ static void verdict(const char *what, const double *worst, const char *extra) {
 }
 
 static void check_cpu(void) {
-    static float x[8 * COLS], coarse[8 * COLS], full[TILES * 32 * COLS], out[8 * TILES * 32];
+    static float x[8 * COLS], coarse[8 * COLS], back[8 * COLS], full[TILES * 32 * COLS], out[8 * TILES * 32];
     static int8_t hi[COLS], lo[COLS];
     static float scales[NB];
-    static uint8_t pack[NB * PACK_BLOCK] __attribute__((aligned(16))), w[TILES * NB * B16_BLOCK] __attribute__((aligned(64)));
+    static uint8_t pack[NB * PACK_BLOCK] __attribute__((aligned(16))), rotated[8][NB * ROTATED_BLOCK] __attribute__((aligned(16))), w[TILES * NB * B16_BLOCK] __attribute__((aligned(64)));
     double worst[N_TILES];
     for (int i = 0; i < 8 * COLS; i++) x[i] = (float)chance();
     for (int t = 0; t < 8; t++) {
         k_quant_pack(x + t * COLS, NB, pack + t / 2 * 64 + t % 2 * 8, (float *)(void *)(pack + 256 + t / 2 * 16 + t % 2 * 4));
         k_quant_wide(x + t * COLS, NB, hi, scales, lo);
         for (int i = 0; i < COLS; i++) coarse[t * COLS + i] = (float)hi[i] * scales[i / 32];      // the 8 bits that most formats see
+        const int8_t *code = (const int8_t *)rotated[t];
+        float *size = (float *)(void *)(rotated[t] + COLS);
+        k_quant_rotated(x + t * COLS, NB, (int8_t *)rotated[t], size);
+        for (int i = 0; i < COLS; i++) back[t * COLS + i] = (float)code[i] * size[i / 32];
+        k_wht32(back + t * COLS, COLS);     // its own inverse
     }
     k_quant_wide(x, NB, hi, scales, lo);
     for (int k = 0; k < N_TILES; k++) {
         random_tiles(k, w, full);
-        const float *seen = tiles[k].wide ? x : coarse;
+        int turned = tiles[k].type == TYPE_VQ2S || tiles[k].type == TYPE_VQ3S;
+        const float *seen = tiles[k].wide ? x : turned ? back : coarse;
         int64_t bytes = bare_type_row_bytes(tiles[k].type, COLS) * 32;
         for (int t = 0; t < TILES; t++) {
             size_t rows = t ? ROWS - 32 : 32;
             if (tiles[k].wide) tiles[k].wide(w + t * bytes, hi, scales, NB, out + t * 32, lo, rows);
+            else if (turned) tiles[k].dot(w + t * bytes, (const int8_t *)rotated[0], (const float *)(const void *)(rotated[0] + COLS), NB, out + t * 32, rows);
             else tiles[k].dot(w + t * bytes, hi, scales, NB, out + t * 32, rows);
         }
         worst[k] = error(full, seen, out, 0, 1, ROWS);
-        for (int t = 0; t < TILES; t++) tiles[k].mm(w + t * bytes, pack, NB, out + t * 32, TILES * 32 * 4, t ? ROWS - 32 : 32);
+        for (int t = 0; t < TILES; t++) tiles[k].mm(w + t * bytes, turned ? rotated[0] : pack, NB, out + t * 32, TILES * 32 * 4, t ? ROWS - 32 : 32);
         worst[k] = fmax(worst[k], error(full, seen, out, TILES * 32, 8, ROWS));
     }
     verdict("CPU", worst, "");
 }
 
 static void check_amx(void) {
-    if (!amx_fp_available()) { say(WARN, "AMX", "not the matrix unit this program knows (M2, M3): long prompts on --cpu are slower"); return; }
+    const char *unit = amx_fp_available() ? "AMX" : "SME";      // bare_amx_sgemm takes the one that is there
+    if (!amx_fp_available() && !sme_available()) { say(WARN, "AMX", "no matrix unit this program knows (AMX of M2 and M3, SME of M4 and M5): long prompts on --cpu are slower"); return; }
     enum { M = 37, N = 97, K = 260 };
     static float a[M * K], b[N * K], c[M * N];
     for (int i = 0; i < M * K; i++) a[i] = (float)chance();
@@ -154,7 +170,7 @@ static void check_amx(void) {
         double e = fabs(c[m * N + n] - sum);
         if (!(e <= worst)) worst = e == e ? e : INFINITY;
     }
-    say(worst < 1e-3 ? OK : FAIL, "AMX", "matrix product, largest error %.0e", worst);
+    say(worst < 1e-3 ? OK : FAIL, unit, "matrix product, largest error %.0e", worst);
 }
 
 // Metal without Objective-C. GET: a message without arguments, SEND(types): with them.
@@ -181,7 +197,7 @@ static double gpu_product(id device, id library, id queue, id memory, const char
     SEND(void, id, size_t)(encoder, sel_registerName("useResource:usage:"), memory, 3);
     SEND(void, id)(encoder, sel_registerName("setComputePipelineState:"), pipeline);
     SEND(void, const void *, size_t, size_t)(encoder, sel_registerName("setBytes:length:atIndex:"), &args, sizeof args, 0);
-    SEND(void, size_t, size_t)(encoder, sel_registerName("setThreadgroupMemoryLength:atIndex:"), 4096, 0);
+    SEND(void, size_t, size_t)(encoder, sel_registerName("setThreadgroupMemoryLength:atIndex:"), 8192, 0);
     SEND(void, size3, size3)(encoder, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), groups, (size3){threads, 1, 1});
     GET(void, encoder, "endEncoding");
     GET(void, commands_of, "commit");
@@ -267,18 +283,17 @@ static void check_simd(void) {
 static void check_app(void) {
     double t0 = cli_now();
     char chip[64] = "?", os[32] = "?";
-    int32_t i8mm = 0;
+    int cpu = cli_cpu_ok();
     int64_t ram = 0;
     size_t size = sizeof chip;
     sysctlbyname("machdep.cpu.brand_string", chip, &size, NULL, 0);
     size = sizeof os; sysctlbyname("kern.osproductversion", os, &size, NULL, 0);
     size = sizeof ram; sysctlbyname("hw.memsize", &ram, &size, NULL, 0);
-    size = sizeof i8mm; sysctlbyname("hw.optional.arm.FEAT_I8MM", &i8mm, &size, NULL, 0);
     printf("bare %s %s(.bare format %d)%s\n", BARE_RELEASE, bare_ansi_dim(stdout), BARE_VERSION, bare_ansi_reset(stdout));
-    say(i8mm ? OK : FAIL, "computer", "%s, %lld + %lld cores, %lld GB, macOS %s%s", chip, cli_cores(0), cli_cores(1), ram >> 30, os,
-        i8mm ? "" : ": no i8mm, M2 or later is required");
-    if (i8mm) check_simd();
-    if (i8mm) check_cpu();                      // else: illegal instructions
+    say(cpu ? OK : FAIL, "computer", "%s, %lld + %lld cores, %lld GB, macOS %s%s", chip, cli_cores(0), cli_cores(1), ram >> 30, os,
+        cpu ? "" : ": " CPU_NOT_OK);
+    if (cpu) check_simd();
+    if (cpu) check_cpu();                      // else: illegal instructions
     check_amx();
     check_gpu();
     bare_log(1, "system audit finished in %.2f s", cli_now() - t0);

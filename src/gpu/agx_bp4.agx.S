@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Hand-written Apple M3 GPU machine code (AGX3, applegpu_g15) for Split-Bitplane BP4 exact kernels:
 //   - agx_mv_47   (`mv_47`   : 1-token matvec, 61.5% of Qwen3.5-9B / Gemma 4 weights)
 //   - agx_silu_47 (`silu_47` : fused Gate+Up+SiLU MLP, 38.5% of Qwen3.5-9B weights)
@@ -67,9 +71,11 @@
     GMAC_HI     \acc1, 59, (\h1) + 1
 .endm
 
-// Load 2-byte fp16 scale *(pH2 + (idx << 1)) into r4.l in slot 5, KEEPING idx (bit 7 = 0!)
-.macro GLOAD_SCALE base_pH2, idx
-    .byte   0x67, 0x00, 0x44, 0x08, \base_pH2, \idx, 0x20, 0x00, 0x01, 0x09, 0x00, 0x40, 0x64, 0x00
+// Load 2-byte fp16 scale *(pH2 + (idx << 1)) into r4.l in scoreboard `slot`, KEEPING idx (bit 7 = 0!)
+.macro GLOAD_SCALE base_pH2, idx, slot=5
+    .byte   0x67, 0x00, 0x44, 0x08, \base_pH2, \idx, 0x20, 0x00
+    .byte   0x01 | (((\slot) - 1) & 3) << 6, ((\slot) - 1) >> 2 | 0x08
+    .byte   0x00, 0x40, 0x64, 0x00
 .endm
 
 .section __TEXT,__const
@@ -132,33 +138,37 @@ _agx_mv_47_body:
     GWAIT   1
     .byte   0x43, 0x00, 0x80, 0x21
 
-1:  // Single-burst 9-load issue into slot 5 (r36 = lane ID, kept!)
-    GLOAD       37, 0x11, 2, 1, 36,   0, 2, 5               // r37 = pL1[l]
-    GLOAD       38, 0x11, 5, 1, 36,   0, 2, 5               // r38 = pM1[l]
-    GLOAD       39, 0x11, 7, 1, 36,  64, 2, 5               // r39 = pH2_w0[l]
-    GLOAD       40, 0x11, 7, 1, 36, 192, 2, 5               // r40 = pH2_w1[l]
-    GLOAD_SCALE 7, 36                                       // r4.l = pH2_scale[l]
-    GLOAD_GPR   20, 0x17, 0,  0, 5                          // r20..r23 = h[0..1]
-    GLOAD_GPR   24, 0x17, 0, 16, 5                          // r24..r27 = h[2..3]
-    GLOAD_GPR   28, 0x17, 0, 32, 5                          // r28..r31 = h[4..5]
-    GLOAD_GPR   32, 0x17, 0, 48, 5                          // r32..r35 = h[6..7]
+1:  // Multi-slot 9-load issue: weights->slot 4, h[0..3]->slot 5, h[4..7]->slot 2, scale->slot 3
+    // Overlaps BP4_UNPACK 0..1 with h[0..3] DRAM latency and DOT 0..3 with h[4..7]/scale latency!
+    GLOAD       37, 0x11, 2, 1, 36,   0, 2, 4               // r37 = pL1[l]        (slot 4)
+    GLOAD       38, 0x11, 5, 1, 36,   0, 2, 4               // r38 = pM1[l]        (slot 4)
+    GLOAD       39, 0x11, 7, 1, 36,  64, 2, 4               // r39 = pH2_w0[l]     (slot 4)
+    GLOAD       40, 0x11, 7, 1, 36, 192, 2, 4               // r40 = pH2_w1[l]     (slot 4)
+    GLOAD_GPR   20, 0x17, 0,  0, 5                          // r20..r23 = h[0..1]  (slot 5)
+    GLOAD_GPR   24, 0x17, 0, 16, 5                          // r24..r27 = h[2..3]  (slot 5)
+    GLOAD_GPR   28, 0x17, 0, 32, 2                          // r28..r31 = h[4..5]  (slot 2)
+    GLOAD_GPR   32, 0x17, 0, 48, 2                          // r32..r35 = h[6..7]  (slot 2)
+    GLOAD_SCALE 7, 36, 3                                    // r4.l = pH2_scale[l] (slot 3)
     // Advance h pointer (r0:r1 += nsg * 64) while loads are in flight
     .byte   0x9f, 0x00, 0x54, 0x00, 0x02, 0x34, 0x22, 0x00, 0x70, 0x28, 0x22, 0x00
-    GWAIT   5                                               // SINGLE wait per block!
+    GWAIT   4                                               // weights ready; h & scale still in flight!
 
     BP4_UNPACK 0, 39, 40, 38, 37, 56, 41, 42, 43, 18, 21, 22, 24, 19, 20
     BP4_UNPACK 1, 39, 40, 38, 37, 58, 41, 42, 43, 18, 21, 22, 24, 19, 20
+    GWAIT   5                                               // h[0..3] ready
     BP4_DOT2   20, 22, 19, 18, 1
     BP4_UNPACK 2, 39, 40, 38, 37, 56, 41, 42, 43, 18, 21, 22, 24, 19, 20
     BP4_UNPACK 3, 39, 40, 38, 37, 58, 41, 42, 43, 18, 21, 22, 24, 19, 20
     BP4_DOT2   24, 26, 19, 18, 0
     BP4_UNPACK 4, 39, 40, 38, 37, 56, 41, 42, 43, 18, 21, 22, 24, 19, 20
     BP4_UNPACK 5, 39, 40, 38, 37, 58, 41, 42, 43, 18, 21, 22, 24, 19, 20
+    GWAIT   2                                               // h[4..7] ready
     BP4_DOT2   28, 30, 19, 18, 0
     BP4_UNPACK 6, 39, 40, 38, 37, 56, 41, 42, 43, 18, 21, 22, 24, 19, 20
     BP4_UNPACK 7, 39, 40, 38, 37, 58, 41, 42, 43, 18, 21, 22, 24, 19, 20
     BP4_DOT2   32, 34, 19, 18, 0
     GADD    19, 19, 18
+    GWAIT   3                                               // r4.l scale ready right before multiply!
 
     .byte   0x49, 0x08, 0x6d, 0x32, 0x00, 0xa2, 0x9f, 0x01, 0x54, 0x22, 0x03, 0x1c
     .byte   0x72, 0xa8, 0x11, 0x05, 0xc9, 0x29, 0x1a, 0x27, 0x42, 0xa3, 0x35, 0x0f
@@ -263,31 +273,34 @@ _agx_silu_47_body:
     GWAIT   1
     .byte   0xb3, 0x00, 0x80, 0x21
 
-2:  GLOAD       52, 0x11,  5, 1, 43,   0, 2, 5
-    GLOAD       53, 0x11,  7, 1, 43,   0, 2, 5
-    GLOAD       54, 0x11, 11, 1, 43,  64, 2, 5
-    GLOAD       55, 0x11, 11, 1, 43, 192, 2, 5
-    GLOAD_SCALE 11, 43
+2:  GLOAD       52, 0x11,  5, 1, 43,   0, 2, 4
+    GLOAD       53, 0x11,  7, 1, 43,   0, 2, 4
+    GLOAD       54, 0x11, 11, 1, 43,  64, 2, 4
+    GLOAD       55, 0x11, 11, 1, 43, 192, 2, 4
     GLOAD_GPR   28, 0x17,  9,  0, 5
     GLOAD_GPR   32, 0x17,  9, 16, 5
-    GLOAD_GPR   44, 0x17,  9, 32, 5
-    GLOAD_GPR   48, 0x17,  9, 48, 5
+    GLOAD_GPR   44, 0x17,  9, 32, 2
+    GLOAD_GPR   48, 0x17,  9, 48, 2
+    GLOAD_SCALE 11, 43, 3
     .byte   0x9f, 0x00, 0x54, 0x12, 0x02, 0x50, 0x22, 0x90, 0x70, 0x28, 0x22, 0x00
-    GWAIT   5
+    GWAIT   4
 
     BP4_UNPACK 0, 54, 55, 53, 52, 56, 36, 37, 38, 17, 20, 21, 25, 18, 19
     BP4_UNPACK 1, 54, 55, 53, 52, 58, 36, 37, 38, 17, 20, 21, 25, 18, 19
+    GWAIT   5
     BP4_DOT2   28, 30, 26, 27, 1
     BP4_UNPACK 2, 54, 55, 53, 52, 56, 36, 37, 38, 17, 20, 21, 25, 18, 19
     BP4_UNPACK 3, 54, 55, 53, 52, 58, 36, 37, 38, 17, 20, 21, 25, 18, 19
     BP4_DOT2   32, 34, 26, 27, 0
     BP4_UNPACK 4, 54, 55, 53, 52, 56, 36, 37, 38, 17, 20, 21, 25, 18, 19
     BP4_UNPACK 5, 54, 55, 53, 52, 58, 36, 37, 38, 17, 20, 21, 25, 18, 19
+    GWAIT   2
     BP4_DOT2   44, 46, 26, 27, 0
     BP4_UNPACK 6, 54, 55, 53, 52, 56, 36, 37, 38, 17, 20, 21, 25, 18, 19
     BP4_UNPACK 7, 54, 55, 53, 52, 58, 36, 37, 38, 17, 20, 21, 25, 18, 19
     BP4_DOT2   48, 50, 26, 27, 0
     GADD    26, 26, 27
+    GWAIT   3
 
     .byte   0xc9, 0x08, 0x6d, 0x30, 0x10, 0xa2, 0x9f, 0x01, 0x54, 0x36, 0x03, 0x2c
     .byte   0xaa, 0xa8, 0x11, 0x05, 0x89, 0x39, 0x5a, 0x35, 0x42, 0xb7, 0x35, 0x17
@@ -402,31 +415,34 @@ _agx_gelu_47_body:
     GWAIT   1
     .byte   0xb3, 0x00, 0x80, 0x21
 
-3:  GLOAD       52, 0x11,  5, 1, 43,   0, 2, 5
-    GLOAD       53, 0x11,  7, 1, 43,   0, 2, 5
-    GLOAD       54, 0x11, 11, 1, 43,  64, 2, 5
-    GLOAD       55, 0x11, 11, 1, 43, 192, 2, 5
-    GLOAD_SCALE 11, 43
+3:  GLOAD       52, 0x11,  5, 1, 43,   0, 2, 4
+    GLOAD       53, 0x11,  7, 1, 43,   0, 2, 4
+    GLOAD       54, 0x11, 11, 1, 43,  64, 2, 4
+    GLOAD       55, 0x11, 11, 1, 43, 192, 2, 4
     GLOAD_GPR   28, 0x17,  9,  0, 5
     GLOAD_GPR   32, 0x17,  9, 16, 5
-    GLOAD_GPR   44, 0x17,  9, 32, 5
-    GLOAD_GPR   48, 0x17,  9, 48, 5
+    GLOAD_GPR   44, 0x17,  9, 32, 2
+    GLOAD_GPR   48, 0x17,  9, 48, 2
+    GLOAD_SCALE 11, 43, 3
     .byte   0x9f, 0x00, 0x54, 0x12, 0x02, 0x50, 0x22, 0x90, 0x70, 0x28, 0x22, 0x00
-    GWAIT   5
+    GWAIT   4
 
     BP4_UNPACK 0, 54, 55, 53, 52, 56, 36, 37, 38, 17, 20, 21, 25, 18, 19
     BP4_UNPACK 1, 54, 55, 53, 52, 58, 36, 37, 38, 17, 20, 21, 25, 18, 19
+    GWAIT   5
     BP4_DOT2   28, 30, 26, 27, 1
     BP4_UNPACK 2, 54, 55, 53, 52, 56, 36, 37, 38, 17, 20, 21, 25, 18, 19
     BP4_UNPACK 3, 54, 55, 53, 52, 58, 36, 37, 38, 17, 20, 21, 25, 18, 19
     BP4_DOT2   32, 34, 26, 27, 0
     BP4_UNPACK 4, 54, 55, 53, 52, 56, 36, 37, 38, 17, 20, 21, 25, 18, 19
     BP4_UNPACK 5, 54, 55, 53, 52, 58, 36, 37, 38, 17, 20, 21, 25, 18, 19
+    GWAIT   2
     BP4_DOT2   44, 46, 26, 27, 0
     BP4_UNPACK 6, 54, 55, 53, 52, 56, 36, 37, 38, 17, 20, 21, 25, 18, 19
     BP4_UNPACK 7, 54, 55, 53, 52, 58, 36, 37, 38, 17, 20, 21, 25, 18, 19
     BP4_DOT2   48, 50, 26, 27, 0
     GADD    26, 26, 27
+    GWAIT   3
 
     .byte   0xc9, 0x08, 0x6d, 0x30, 0x10, 0xa2, 0x9f, 0x01, 0x54, 0x36, 0x03, 0x2c
     .byte   0xaa, 0xa8, 0x11, 0x05, 0x89, 0x39, 0x5a, 0x35, 0x42, 0xb7, 0x35, 0x17

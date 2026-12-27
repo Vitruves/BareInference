@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Shared persistent model session for bare conversational and bare server:
 // loads once, wires Metal/pipelines/screen, maintains exact KV prefix cache across turns/requests.
 #pragma once
@@ -52,6 +56,7 @@ typedef struct {
     int64_t cache_hit_tokens;
     int64_t generated_tokens;
     double prefill_s;
+    double ttft_s;
     double decode_s;
     const char *finish_reason;              // "stop", "length", "abort"
     int32_t *gen_tokens;                    // optional caller-provided buffer [max_tokens]

@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Unified model descriptor shared by load.c, chat.c, forward.S, and metal.S.
 // One model module handles Qwen3, Qwen3.5, Gemma 4, and generic Llama/Qwen2/Mistral/Gemma2-3/Phi3
 // GGUF files across all GGML quantization formats.
@@ -158,6 +162,7 @@
 #define M_ALL_B8        456   // int32: 1 when all layer matrices are already TYPE_B8 (G8) on disk (zero-copy GPU!)
 #define M_IS_BARE       460   // int32: 0 = GGUF, 1 = .bare
 #define M_HAS_F32       464   // int32: 1 when a layer matrix is TYPE_F32: the AMX engine multiplies it with M_XACT
+#define M_NO_LO         468   // int32: 1 when no layer matrix needs 15-bit lo halves (skip lo in n==1 quant)
 #define M_EXT           472   // struct arch *, or NULL
 #define M_SIZE          488
 
@@ -217,7 +222,7 @@ typedef struct model {
     void *dir;                                      // the tensor directory, for model_pack
     const char *chat_tpl;                           // tokenizer.chat_template inside mmapped GGUF, or NULL
     size_t chat_tpl_len;
-    int32_t all_b8, is_bare, has_f32;
+    int32_t all_b8, is_bare, has_f32, no_lo;
     struct arch *ext;                               // an architecture of src/arch, which has its own pass, or NULL
     int32_t end_ids[2];                             // tokenizer.ggml.eot_token_id and eom_token_id, 0: absent
 } model;
@@ -237,7 +242,7 @@ SAME(model, file, M_FILE); SAME(model, lo, M_LO); SAME(model, arena, M_ARENA);
 SAME(model, rms_eps, M_RMS_EPS); SAME(model, act, M_ACT); SAME(model, fast_q8, M_FAST_Q8);
 SAME(model, arch_name, M_ARCH_NAME); SAME(model, chat_kind, M_CHAT_KIND);
 SAME(model, think_pres, M_THINK_PRES); SAME(model, xact, M_XACT);
-SAME(model, all_b8, M_ALL_B8); SAME(model, is_bare, M_IS_BARE); SAME(model, has_f32, M_HAS_F32); SAME(model, ext, M_EXT);
+SAME(model, all_b8, M_ALL_B8); SAME(model, is_bare, M_IS_BARE); SAME(model, has_f32, M_HAS_F32); SAME(model, no_lo, M_NO_LO); SAME(model, ext, M_EXT);
 _Static_assert(sizeof(model) == M_SIZE, "model size");
 #undef SAME
 
@@ -257,6 +262,11 @@ _Static_assert(sizeof(model) == M_SIZE, "model size");
 #define PACK_VQ2  10
 #define PACK_VQ2M 11
 #define PACK_VQ3  12
+#define PACK_B4S  13
+#define PACK_B4AS 14
+#define PACK_VQ2S 15
+#define PACK_VQ3S 16
+#define PACK_B12  17
 int64_t bare_pack_file(const char *in_path, const char *out_path, int64_t mode);    // .bare files too, unless PACK_AUTO
 int64_t bare_pack_file_ex(const char *in_path, const char *out_path, int64_t mode,
                           const char *default_stem, const char *default_ext,
@@ -267,7 +277,9 @@ int64_t model_pack(engine *e, const char *path);
 int64_t model_pack_ex(engine *e, const char *path, int64_t mode);
 void model_load(engine *e, tokenizer *t, const char *path, int64_t n_ctx, int64_t n_threads, int64_t fast);
 extern int model_background;        // set before model_load: it returns before the file is read and the screen built, see load.c
+extern int model_gpu_only;          // explicit --gpu: no scheduling of expert projections on the CPU
 extern int model_cpu;               // set before model_load: the GPU will not be asked, see arch_choose
+extern int model_mtp;                       // load the head that guesses tokens, when the file has one: src/arch/mtp.h
 extern int model_no_fetch;          // set before model_load: skip prefaulting the whole file (saves physical RAM for adaptive BP4)
 int model_screen_ready(void);
 int model_screen_progress(void);    // 0..100 percent of output screen build completed
@@ -330,10 +342,14 @@ char *jinja_json_text(const char *json, size_t json_len, int numbered, size_t *o
 // chat.c
 void model_setup_chat(model *m, const tokenizer *t, const char *chat_tpl, size_t chat_tpl_len);
 int64_t model_tokenize_special(const tokenizer *t, const char *text, size_t len, int32_t *out);
+int64_t model_tokenize_fit(const tokenizer *t, const char *text, size_t len, int32_t *out, int64_t cap);        // -1: more than cap
 int64_t model_chat(const model *m, const tokenizer *t, const char *text, size_t len, int think, int32_t *out);
 int64_t model_chat_ex(const model *m, const tokenizer *t, const char *system_prompt,
                       const char *text, size_t len, int think, int use_jinja,
                       char **rendered_out, int32_t *out, int64_t out_cap);
+// -1: more than out_cap tokens. CHAT_REFUSED: the template of the file does not take this conversation, model_chat_error says why
+enum { CHAT_REFUSED = -2 };
+extern char model_chat_error[256];
 int64_t model_chat_messages(const model *m, const tokenizer *t,
                             const chat_message *msgs, int64_t n_msgs,
                             int think, int add_gen, int32_t *out, int64_t out_cap);

@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Each kernel against a plain scalar C version, on random data.
 #include "model.h"
 #include "gfile.h"
@@ -109,7 +113,108 @@ static void test_amx(void) {
     }
 }
 
+// Rows of the formats of kquant.S times one vector, against the rows as floats: 1, 2 and 9 blocks of 256, 7 rows
+static void test_rows(void) {
+    static const struct { const char *name; int32_t type; size_t bytes, scale; int more, f; } all[] = {
+        {"q4_k rows", TYPE_Q4_K, 144, 0, 1, 1}, {"q5_k rows", TYPE_Q5_K, 176, 0, 1, 1}, {"q6_k rows", TYPE_Q6_K, 210, 208, 0, 2}, {"q2_k rows", TYPE_Q2_K, 84, 80, 1, 2},
+        {"q3_k rows", TYPE_Q3_K, 110, 108, 0, 2}, {"q5_0 rows", TYPE_Q5_0, 22, 0, 0, 1}, {"q5_1 rows", TYPE_Q5_1, 24, 0, 1, 1}, {"iq2_xxs rows", TYPE_IQ2_XXS, 66, 0, 0, 0},
+        {"iq2_xs rows", TYPE_IQ2_XS, 74, 0, 0, 0}, {"iq2_s rows", TYPE_IQ2_S, 82, 0, 0, 0}, {"iq3_xxs rows", TYPE_IQ3_XXS, 98, 0, 0, 0}, {"iq3_s rows", TYPE_IQ3_S, 110, 0, 0, 0}};
+    typedef void rows_f(const uint8_t *, size_t, const int8_t *, const float *, size_t, float *, size_t, const void *);
+    static void *const fn[] = {k_q4_k_dot_rows_q8_pre, k_q5_k_dot_rows_q8_pre, k_q6_k_dot_rows_q8_pre, k_q2_k_dot_rows_q8_pre, k_q3_k_dot_rows_q8_pre, k_q5_0_dot_rows_q8_pre,
+        k_q5_1_dot_rows_q8_pre, k_iq2_xxs_dot_rows_q8, k_iq2_xs_dot_rows_q8, k_iq2_s_dot_rows_q8, k_iq3_xxs_dot_rows_q8, k_iq3_s_dot_rows_q8};
+    enum { R = 7, MOST = 9 * 256 };
+    static uint8_t w[R * MOST];
+    static float x[MOST], row[MOST], scales[MOST / 32], sums[MOST / 32], got[3 * R + 1], want[3 * R + 1];
+    static int8_t hi[MOST];
+    static int32_t sum16[MOST / 16];
+    for (size_t f = 0; f < sizeof all / sizeof *all; f++) {
+        size_t block = all[f].type == TYPE_Q5_0 || all[f].type == TYPE_Q5_1 ? 32 : 256;
+        for (int s = 0; s < 3; s++) {
+            size_t n = (size_t[]){1, 2, 9}[s] * 256 - (block == 32 ? 96 : 0), nb = n / block, rb = nb * all[f].bytes;
+            for (size_t i = 0; i < n; i++) x[i] = rnd(1);
+            k_quant_q8_sums(x, n / 32, hi, scales, sums, sum16);
+            arc4random_buf(w, sizeof w);
+            for (size_t i = 0; i < R * nb; i++) for (int j = 0; j <= all[f].more; j++) { __fp16 d = (__fp16)rnd(0.01f); memcpy(w + i * all[f].bytes + all[f].scale + 2 * (size_t)j, &d, 2); }
+            for (size_t r = 0; r < R; r++) {
+                bare_dequant_row(all[f].type, w + r * rb, (int64_t)n, row);
+                double t = 0;
+                for (size_t i = 0; i < n; i++) t += (double)row[i] * hi[i] * scales[i / 32];
+                want[(size_t)s * R + r] = (float)t;
+            }
+            got[(size_t)s * R + R] = want[(size_t)s * R + R] = 7;            // no row more than asked for
+            ((rows_f *)fn[f])(w, rb, hi, scales, nb, got + s * R, R, all[f].f == 1 ? (const void *)sums : sum16);
+        }
+        check(all[f].name, got, want, 3 * R + 1, 1e-5f, 2e-4f);
+    }
+}
+
+// Full IQ tiles, followed by a partial one. The fused packer must give exactly
+// the same products as decoding to floats and rounding each weight to half.
+static void test_iq_tiles(void) {
+    if (!amx_fp_available() && !sme_available()) return;
+    enum { ROWS = 71, COLS = 512, N = 17 };
+    static const struct { int type; const char *name; } types[] = {
+        {TYPE_IQ2_S, "amx IQ2_S"}, {TYPE_IQ3_XXS, "amx IQ3_XXS"}, {TYPE_IQ3_S, "amx IQ3_S"}};
+    static float x[N * COLS], got[N * ROWS], want[N * ROWS], row[COLS];
+    static __fp16 half[ROWS * COLS];
+    static uint8_t w[ROWS * 2 * 110];
+    for (int i = 0; i < N * COLS; i++) x[i] = rnd(1);
+    for (size_t t = 0; t < sizeof types / sizeof *types; t++) {
+        int type = types[t].type;
+        size_t rb = bare_type_row_bytes(type, COLS);
+        arc4random_buf(w, sizeof w);
+        for (size_t i = 0; i < ROWS * rb; i += rb / 2) {
+            __fp16 d = (__fp16)rnd(0.001f);
+            memcpy(w + i, &d, 2);
+        }
+        for (int r = 0; r < ROWS; r++) {
+            bare_dequant_row(type, w + r * rb, COLS, row);
+            for (int i = 0; i < COLS; i++) half[r * COLS + i] = (__fp16)row[i];
+        }
+        bare_amx_qgemm(TYPE_F16, (const uint8_t *)half, ROWS, COLS, x, COLS, N, want, ROWS);
+        bare_amx_qgemm(type, w, ROWS, COLS, x, COLS, N, got, ROWS);
+        check(types[t].name, got, want, N * ROWS, 0, 0);
+    }
+}
+
+// engine.S passes the second pack's offset and output in x8 and x9.
+__asm__(".text\n.p2align 2\n.globl _test_q8_pair\n_test_q8_pair:\n"
+        "ldp x8, x9, [sp]\nb _k_q8_dot2_rows\n");
+void test_q8_pair(const uint8_t *, size_t, const int8_t *, const float *, size_t, float *, size_t, const int8_t *, size_t, float *);
+
+static void test_q8_rows(void) {
+    enum { BLOCKS = 256, WIDTH = 32 * BLOCKS, ROWS = 8 };
+    static struct { int8_t hi[WIDTH], lo[WIDTH]; float scale[BLOCKS]; } x[2];
+    static uint8_t w[ROWS * BLOCKS * 34];
+    static float input[WIDTH];
+    for (int i = 0; i < 2; i++) {
+        for (int j = 0; j < WIDTH; j++) input[j] = rnd(2);
+        k_quant_wide(input, BLOCKS, x[i].hi, x[i].scale, x[i].lo);
+    }
+    arc4random_buf(w, sizeof w);
+    for (int i = 0; i < ROWS * BLOCKS; i++) {
+        __fp16 scale = rnd(0.01f);
+        memcpy(w + i * 34, &scale, 2);
+    }
+    for (int nb = BLOCKS - 1; nb <= BLOCKS; nb++) {
+        float ref[2][ROWS], out[2][ROWS];
+        for (int i = 0; i < 2; i++) for (int j = 0; j < ROWS; j += 4)
+            k_dot_4x1(w + j * nb * 34, nb * 34, x[i].hi, x[i].scale, nb, ref[i] + j, x[i].lo);
+        for (int n = 1; n <= ROWS; n++) {
+            memset(out, 0, sizeof out);
+            test_q8_pair(w, nb * 34, x[0].hi, x[0].scale, nb, out[0], n, x[0].lo, sizeof x[0], out[1]);
+            for (int i = 0; i < 2; i++) if (memcmp(ref[i], out[i], n * sizeof(float))) {
+                fprintf(stderr, "Q8 pair differs for token %d with %d blocks and %d rows\n", i, nb, n);
+                failures++;
+            }
+        }
+    }
+}
+
 int main(void) {
+    test_q8_rows();
+    test_rows();
+    test_iq_tiles();
     test_sample();
     test_amx();
     enum { NB = 32, N = NB * 32, RB = NB * 34, ROWS = 4, COLS = 8 };
@@ -135,7 +240,10 @@ int main(void) {
     for (int c = 0; c < COLS; c++) for (int b = 0; b < NB; b++) {
         float top = 0;
         for (int i = 0; i < 32; i++) top = fmaxf(top, fabsf(src[c][b * 32 + i]));
-        for (int i = 0; i < 32; i++) a16[c][b * 32 + i] = top ? (int32_t)rintf(src[c][b * 32 + i] * (16319 / top)) : 0;
+        // The kernel rounds the quotient to FP32 before multiplying. Keep
+        // -fassociative-math from turning this into (x * 16319) * (1 / top).
+        volatile float inv = top ? 16319.0f / top : 0;
+        for (int i = 0; i < 32; i++) a16[c][b * 32 + i] = (int32_t)rintf(src[c][b * 32 + i] * inv);
         whole[c][b] = top / 16319;
     }
     k_quant_wide(src[0], NB, hi, wide, lo);
@@ -215,8 +323,16 @@ int main(void) {
     for (int p = 0; p < P; p++) sr[p] = (float)(exp((sr[p] - mx) * 0.25) / z);
     check("softmax", sc, sr, P, 1e-4f, 1e-7f);
     k_attn_mix(sc, kv[0], P, mix);
-    for (int i = 0; i < 128; i++) { double t = 0; for (int p = 0; p < P; p++) t += (double)(__fp16)sc[p] * kv[p][i]; mr[i] = (float)t; }   // weights are used as fp16
-    check("attn mix", mix, mr, 128, 1e-3f, 2e-3f);
+    // Each group of 32 half FMAs is added to the result in single precision.
+    for (int i = 0; i < 128; i++) {
+        mr[i] = 0;
+        for (int b = 0; b < P; b += 32) {
+            __fp16 sum = 0;
+            for (int p = b; p < P && p < b + 32; p++) sum = (__fp16)((double)sum + (double)(__fp16)sc[p] * kv[p][i]);
+            mr[i] += sum;
+        }
+    }
+    check("attn mix", mix, mr, 128, 0, 0);
 
     int64_t best = 0;
     for (int i = 0; i < N; i++) { b[i] = rnd(1); if (b[i] > b[best]) best = i; }
@@ -452,7 +568,7 @@ int main(void) {
                 }
                 q4_8ref[0][r] = (float)t;
             }
-            (is_s ? k_iq3_s_dot_4x1_q8 : k_iq3_xxs_dot_4x1_q8)(w3, rb, hi, wide, NB256, o4);
+            (is_s ? k_iq3_s_dot_rows_q8 : k_iq3_xxs_dot_rows_q8)(w3, rb, hi, wide, NB256, o4, 4);
             check(is_s ? "iq3_s dot q8" : "iq3_xxs dot q8", o4, q4_8ref[0], 4, 1e-5f, 1e-3f);
         }
     }
@@ -744,10 +860,13 @@ int main(void) {
     {
         int64_t has_amx = amx_fp_available(), has_sme = sme_available();
         if (has_amx || has_sme) {
-            static const struct { int H, br, pos0, win, ring; float cap; const char *name; } fa[] = {
-                {128, 32,  0, 4096, 4096,  0.0f, "amx fa2 h128 c"},
-                {256, 25, 64,   32,   48, 50.0f, "amx fa2 h256 sw"},
-                {512, 19, 40,   48,   64, 30.0f, "amx fa2 h512 sc"},
+            static const struct { int H, br, pos0, win, ring, has_sink; float cap, sink; const char *name; } fa[] = {
+                {128, 32,  0, 4096, 4096, 0,  0.0f, 0.0f, "amx fa2 h128 c"},
+                {256, 25, 64,   32,   48, 0, 50.0f, 0.0f, "amx fa2 h256 sw"},
+                {512, 19, 40,   48,   64, 0, 30.0f, 0.0f, "amx fa2 h512 sc"},
+                { 64, 24, 32,   64,  128, 1,  0.0f, 2.5f, "amx fa2 h64 snk"},
+                {576, 32, 90, 4096, 4096, 0,  0.0f, 0.0f, "amx fa2 h576 c"},
+                {768, 21, 40,   48,   64, 0,  0.0f, 0.0f, "amx fa2 h768 sw"},
             };
             for (size_t c = 0; c < sizeof fa / sizeof *fa; c++) {
                 int H = fa[c].H, br = fa[c].br, pos0 = fa[c].pos0, win = fa[c].win, ring = fa[c].ring;
@@ -764,14 +883,14 @@ int main(void) {
                     .q = fq + H, .k = fk, .v = fv, .out = fo + H,
                     .q_stride_bytes = 2 * H * 2, .o_stride_bytes = (2 * H + 16) * 4,
                     .head_dim = H, .br = br, .pos0 = pos0, .window = win, .ring = ring,
-                    .scale = scale, .cap = cap,
+                    .scale = scale, .cap = cap, .sink = fa[c].sink, .has_sink = fa[c].has_sink,
                 };
                 k_amx_flash_attn_prefill(&a, has_amx ? 0 : 1);
                 for (int t = 0; t < br; t++) {
                     int pq = pos0 + t, first = pq + 1 - win;
                     if (first < 0) first = 0;
                     int len = pq - first + 1;
-                    double *sc = malloc((size_t)len * 8), mx = -1e30, sum = 0;
+                    double *sc = malloc((size_t)len * 8), mx = fa[c].has_sink ? (double)fa[c].sink : -1e30, sum = 0;
                     for (int j = 0; j < len; j++) {
                         int sl = (first + j) % ring;
                         double d = 0;
@@ -781,6 +900,7 @@ int main(void) {
                         sc[j] = d;
                         if (d > mx) mx = d;
                     }
+                    if (fa[c].has_sink) sum = exp((double)fa[c].sink - mx);
                     for (int j = 0; j < len; j++) { sc[j] = exp(sc[j] - mx); sum += sc[j]; }
                     for (int i = 0; i < H; i++) {
                         double acc = 0;
@@ -827,12 +947,15 @@ int main(void) {
                 k_quant_pack(xf + t * COLS, NB, pack8 + (t / 2) * 64 + (t % 2) * 8,
                              (float *)(pack8 + 256 + (t / 2) * 16 + (t % 2) * 4));
 
-            // Precompute exact 8-bit quantized activations (matching dot_q8 / mm_q8 kernels)
-            static float xq8[T8 * COLS];
+            // Compare each product with the activations it actually consumes.
+            static float xq8[T8 * COLS], xq15[T8 * COLS];
             for (int t = 0; t < T8; t++) for (int b = 0; b < NB; b++) {
                 int8_t h_c[32], l_c[32]; float s_c;
                 k_quant_wide(xf + t * COLS + b * 32, 1, h_c, &s_c, l_c);
-                for (int j = 0; j < 32; j++) xq8[t * COLS + b * 32 + j] = (float)h_c[j] * s_c;
+                for (int j = 0; j < 32; j++) {
+                    xq8[t * COLS + b * 32 + j] = (float)h_c[j] * s_c;
+                    xq15[t * COLS + b * 32 + j] = (128 * h_c[j] + l_c[j]) * (s_c / 128);
+                }
             }
 
             float got[T8 * R32], ref[T8 * R32];
@@ -841,17 +964,17 @@ int main(void) {
             k_b8_dot_32x1(b8, hi, xsc, NB, got, lo, R32);
             for (int r = 0; r < R32; r++) {
                 float wr[COLS]; bare_dequant_row(TYPE_Q8_0, q8 + r * NB * 34, COLS, wr);
-                double s = 0; for (int i = 0; i < COLS; i++) s += (double)wr[i] * (double)xf[i];
+                double s = 0; for (int i = 0; i < COLS; i++) s += (double)wr[i] * (double)xq15[i];
                 ref[r] = (float)s;
             }
-            check("b8 dot 32x1 ", got, ref, R32, 2e-4f, 2e-3f);
+            check("b8 dot 32x1 ", got, ref, R32, 1e-5f, 2e-4f);
             k_b8_mm_32x8(b8, pack8, NB, got, R32 * 4, R32);
             for (int t = 0; t < T8; t++) for (int r = 0; r < R32; r++) {
                 float wr[COLS]; bare_dequant_row(TYPE_Q8_0, q8 + r * NB * 34, COLS, wr);
-                double s = 0; for (int i = 0; i < COLS; i++) s += (double)wr[i] * (double)xf[t * COLS + i];
+                double s = 0; for (int i = 0; i < COLS; i++) s += (double)wr[i] * (double)xq15[t * COLS + i];
                 ref[t * R32 + r] = (float)s;
             }
-            check("b8 mm 32x8  ", got, ref, T8 * R32, 2e-4f, 2e-3f);
+            check("b8 mm 32x8  ", got, ref, T8 * R32, 1e-5f, 2e-4f);
 
             // 2. B4 (Q4_0 bit-exact, 29-row odd tail!): dot & mm
             k_b4_pack_q4(q4, NB * 18, NB, R29, b4);
@@ -982,7 +1105,6 @@ int main(void) {
                 CHECK_BEXT("b5 ", b5,  w_b5,  k_b5_dot_32x1(b5, hi, xsc, NB, got, R29),     k_b5_mm_32x8(b5, pack8, NB, got, R29*4, R29),  xq8);
                 CHECK_BEXT("b6 ", b6,  w_b6,  k_b6_dot_32x1(b6, hi, xsc, NB, got, R29),     k_b6_mm_32x8(b6, pack8, NB, got, R29*4, R29),  xq8);
                 CHECK_BEXT("b16", b16, w_b16, k_b16_dot_32x1(b16, hi, xsc, NB, got, lo, R29), k_b16_mm_32x8(b16, pack8, NB, got, R29*4, R29), xf);
-                #undef CHECK_BEXT
 
                 // Generated bkc.py Split-Bitplane BP4 (exact 4-bit, progressive H3 3-bit, H2 2-bit, mm_32x8, unpack_f16)
                 static uint8_t q4_raw[R29 * NB * 18], bp4[NB * BP4_BLOCK];
@@ -1097,6 +1219,195 @@ int main(void) {
                 for (int i = 0; i < 128; i++) wh[i] = wh0[i] = rnd(2.0f);
                 k_wht32(wh, 128); k_wht32(wh, 128); // orthonormal involution: H * H = I
                 check("wht32 involut.", wh, wh0, 128, 1e-5f, 1e-5f);
+
+                // 8. Pure NEON qwen35_gates (zero libm, odd head count = 19, wide range [-30, 30])
+                {
+                    enum { NH = 19 };
+                    float ab[2 * NH], dt[NH], ssm_a[NH], gb_got[2 * NH], gb_ref[2 * NH];
+                    for (int h = 0; h < NH; h++) {
+                        ab[h] = rnd(25.0f);
+                        ab[NH + h] = rnd(25.0f);
+                        dt[h] = rnd(5.0f);
+                        ssm_a[h] = -0.05f - fabsf(rnd(2.0f));
+                        double z = (double)ab[h] + (double)dt[h];
+                        double sp = z > 0.0 ? z + log1p(exp(-z)) : log1p(exp(z));
+                        gb_ref[h] = (float)exp((double)ssm_a[h] * sp);
+                        gb_ref[NH + h] = (float)(1.0 / (1.0 + exp(-(double)ab[NH + h])));
+                    }
+                    qwen35_gates(ab, gb_got, NH, dt, ssm_a);
+                    check("qwen35_gates ", gb_got, gb_ref, 2 * NH, 3e-6f, 3e-6f);
+                }
+
+                // 9. Native FEAT_BF16 k_bf16_dot4 (exact BF16 rounding parity + FP32 bound)
+                {
+                    uint16_t wb[4 * COLS];
+                    float ref_bf[4], ref_f32[4], got_bf[4];
+                    for (int r = 0; r < 4; r++) {
+                        double s_bf = 0, s_f32 = 0;
+                        for (int i = 0; i < COLS; i++) {
+                            float vf = rnd(2.0f);
+                            uint32_t u; memcpy(&u, &vf, 4);
+                            wb[r * COLS + i] = (uint16_t)(u >> 16);
+                            u &= 0xffff0000u; memcpy(&vf, &u, 4);
+                            uint32_t ux; memcpy(&ux, &xf[i], 4);
+                            uint32_t rne = (ux + 0x7fffu + ((ux >> 16) & 1u)) & 0xffff0000u;
+                            float xb; memcpy(&xb, &rne, 4);
+                            s_bf += (double)vf * (double)xb;
+                            s_f32 += (double)vf * (double)xf[i];
+                        }
+                        ref_bf[r] = (float)s_bf;
+                        ref_f32[r] = (float)s_f32;
+                    }
+                    k_bf16_dot4(wb, COLS * 2, xf, COLS, got_bf, 1.0f);
+                    check("bf16 dot4 bf ", got_bf, ref_bf, 4, 1e-5f, 1e-4f);
+                    check("bf16 dot4 f32", got_bf, ref_f32, 4, 2e-2f, 2.5e-1f);
+                }
+
+                // 10. k_quant_wide_sums & k_quant_q8_sums + precomputed *_pre parity
+                {
+                    int8_t hi_w[COLS], lo_w[COLS], hi_q[COLS];
+                    float sc_w[NB], sc_q[NB], as_w[NB], as_q[NB], as_wref[NB], as_qref[NB];
+                    int32_t s16_w[2 * NB], s16_q[2 * NB], s16_wref[2 * NB], s16_qref[2 * NB];
+                    k_quant_wide_sums(xf, NB, hi_w, sc_w, lo_w, as_w, s16_w);
+                    k_quant_q8_sums(xf, NB, hi_q, sc_q, as_q, s16_q);
+                    for (int b = 0; b < NB; b++) {
+                        int sw0 = 0, sw1 = 0, sq0 = 0, sq1 = 0;
+                        for (int i = 0; i < 16; i++) {
+                            sw0 += hi_w[b * 32 + i]; sw1 += hi_w[b * 32 + 16 + i];
+                            sq0 += hi_q[b * 32 + i]; sq1 += hi_q[b * 32 + 16 + i];
+                        }
+                        s16_wref[2 * b + 0] = sw0; s16_wref[2 * b + 1] = sw1;
+                        s16_qref[2 * b + 0] = sq0; s16_qref[2 * b + 1] = sq1;
+                        as_wref[b] = (float)(sw0 + sw1) * sc_w[b];
+                        as_qref[b] = (float)(sq0 + sq1) * sc_q[b];
+                    }
+                    check("quant_w act_s", as_w, as_wref, NB, 1e-6f, 1e-6f);
+                    check("quant_q act_s", as_q, as_qref, NB, 1e-6f, 1e-6f);
+                    int s16_err = 0;
+                    for (int i = 0; i < 2 * NB; i++) if (s16_w[i] != s16_wref[i] || s16_q[i] != s16_qref[i]) s16_err++;
+                    if (s16_err) { printf("FAIL quant sum16 mismatch: %d\n", s16_err); failures++; }
+                    else printf("quant sum16      ok  (%d exact)\n", 2 * NB);
+                    // Verify Q4_K_pre matches Q4_K bit-for-bit
+                    float out_orig[R29], out_pre[R29];
+                    k_q4_k_dot_rows_q8(q4k, (COLS / 256) * 144, hi_q, sc_q, COLS / 256, out_orig, R29);
+                    k_q4_k_dot_rows_q8_pre(q4k, (COLS / 256) * 144, hi_q, sc_q, COLS / 256, out_pre, R29, as_q);
+                    check("q4_k_pre eq  ", out_pre, out_orig, R29, 1e-6f, 1e-6f);
+                }
+
+                // 11. Universal AMX FP16 prefill on ALL .bare tiles (direct unpack exactness + bare_amx_qgemm on B4A, B3, B16, VQ3, odd nrows=29, n=16!)
+                {
+                    // B12: weights of 8 bits come back bit for bit, small ones to 1 part in 2^22 of the largest of their 32
+                    static uint8_t b12[NB * B12_BLOCK];
+                    static float w_b12[R29 * COLS], back[R29 * COLS];
+                    for (int r = 0; r < R29; r++) for (int i = 0; i < COLS; i++) {
+                        uint32_t u; float v = i % 32 ? rnd(1.0f) * ldexpf(1, -(int)arc4random_uniform(20)) * 0.01f : 0.01f;
+                        memcpy(&u, &v, 4); u &= 0xffff0000u; memcpy(&w_b12[r * COLS + i], &u, 4);
+                    }
+                    for (int r = 0; r < R29; r++) k_b12_pack_row(w_b12 + r * COLS, NB, r, b12);
+                    bare_untile(TYPE_B12, b12, COLS, R29, back);
+                    int bad12 = 0;
+                    for (int i = 0; i < R29 * COLS; i++) {
+                        double d = fabs((double)back[i] - w_b12[i]);
+                        if (fabsf(w_b12[i]) >= 0.0078125f / 8192 ? d != 0 : d > 0.0078125 / 4194304) bad12++;
+                    }
+                    if (bad12) { printf("b12 round trip FAILED: %d weights\n", bad12); failures++; } else printf("b12 round trip ok\n");
+                    const float (*w12)[COLS] = (const float (*)[COLS])back;
+                    CHECK_BEXT("b12", b12, w12, k_b12_dot_32x1(b12, hi, xsc, NB, got, lo, R29), k_b12_mm_32x8(b12, pack8, NB, got, R29*4, R29), xf);
+                    #undef CHECK_BEXT
+                    // Direct k_bare_unpack_f16 vs bare_untile exactness check (first 256 cols, odd nrows=29!)
+                    static __fp16 u16[256 * 32];
+                    static float uf_got[256 * 32], uf_ref[256 * 32], w_u[32 * COLS];
+                    const struct { int64_t type; const uint8_t *tile; const char *name; } uchecks[] = {
+                        {TYPE_B4A, b4k, "unpack b4a   "}, {TYPE_B16, b16, "unpack b16   "},
+                        {TYPE_B3,  b3,  "unpack b3    "}, {TYPE_VQ3, vq3, "unpack vq3   "}, {TYPE_B12, b12, "unpack b12   "},
+                        {TYPE_B2,  b2,  "unpack b2    "}, {TYPE_B4I, b4i, "unpack b4i   "}, {TYPE_B4M, b4m, "unpack b4m   "}, {TYPE_B5, b5, "unpack b5    "},
+                        {TYPE_B6,  b6,  "unpack b6    "}, {TYPE_VQ2, vq2, "unpack vq2   "},
+                    };
+                    for (size_t ui = 0; ui < sizeof uchecks / sizeof *uchecks; ui++) {
+                        k_bare_unpack_f16(uchecks[ui].type, uchecks[ui].tile, R29, 256, u16);
+                        bare_untile(uchecks[ui].type, uchecks[ui].tile, COLS, R29, w_u);
+                        for (int k = 0; k < 256; k++) for (int r = 0; r < 32; r++) {
+                            uf_got[k * 32 + r] = (float)u16[k * 32 + r];
+                            uf_ref[k * 32 + r] = r < R29 ? (float)(__fp16)w_u[r * COLS + k] : 0.0f;
+                        }
+                        check(uchecks[ui].name, uf_got, uf_ref, 256 * 32, 2e-3f, 2e-3f);
+                    }
+                    enum { T16 = 16 };
+                    static float x16[T16 * COLS], out16[T16 * R29], ref16[T16 * R29], w_b4a[R29 * COLS];
+                    for (int i = 0; i < T16 * COLS; i++) x16[i] = rnd(0.25f);
+                    bare_untile(TYPE_B4A, b4a, COLS, R29, w_b4a);
+                    for (int t = 0; t < T16; t++) for (int r = 0; r < R29; r++) {
+                        double s = 0; for (int i = 0; i < COLS; i++) s += (double)w_b4a[r * COLS + i] * (double)x16[t * COLS + i];
+                        ref16[t * R29 + r] = (float)s;
+                    }
+                    bare_amx_qgemm(TYPE_B4A, b4a, R29, COLS, x16, COLS, T16, out16, R29);
+                    check("amx b4a tile ", out16, ref16, T16 * R29, 1e-2f, 5e-2f);
+                    // B3
+                    for (int t = 0; t < T16; t++) for (int r = 0; r < R29; r++) {
+                        double s = 0; for (int i = 0; i < COLS; i++) s += w_b3[r][i] * (double)x16[t * COLS + i];
+                        ref16[t * R29 + r] = (float)s;
+                    }
+                    bare_amx_qgemm(TYPE_B3, b3, R29, COLS, x16, COLS, T16, out16, R29);
+                    check("amx b3  tile ", out16, ref16, T16 * R29, 1e-2f, 5e-2f);
+                    // B16
+                    for (int t = 0; t < T16; t++) for (int r = 0; r < R29; r++) {
+                        double s = 0; for (int i = 0; i < COLS; i++) s += w_b16[r][i] * (double)x16[t * COLS + i];
+                        ref16[t * R29 + r] = (float)s;
+                    }
+                    bare_amx_qgemm(TYPE_B16, b16, R29, COLS, x16, COLS, T16, out16, R29);
+                    check("amx b16 tile ", out16, ref16, T16 * R29, 1e-2f, 5e-2f);
+                    // VQ3
+                    for (int t = 0; t < T16; t++) for (int r = 0; r < R29; r++) {
+                        double s = 0; for (int i = 0; i < COLS; i++) s += (double)w_vq3[r][i] * (double)x16[t * COLS + i];
+                        ref16[t * R29 + r] = (float)s;
+                    }
+                    bare_amx_qgemm(TYPE_VQ3, vq3, R29, COLS, x16, COLS, T16, out16, R29);
+                    check("amx vq3 tile ", out16, ref16, T16 * R29, 1e-2f, 5e-2f);
+
+                    // 12. .bare v3 32x128 superblock tiles (B4S, B4AS, VQ2S, VQ3S): pack + untile + dot + mm + AMX FP16!
+                    static uint8_t b4s[(COLS / 128) * B4S_BLOCK], b4as[(COLS / 128) * B4AS_BLOCK];
+                    static uint8_t vq2s[(COLS / 128) * VQ2S_BLOCK], vq3s[(COLS / 128) * VQ3S_BLOCK];
+                    static float w_v3[R29 * COLS];
+                    memset(b4s, 0, sizeof b4s); memset(b4as, 0, sizeof b4as);
+                    memset(vq2s, 0, sizeof vq2s); memset(vq3s, 0, sizeof vq3s);
+                    for (int r = 0; r < R29; r++) {
+                        float frow[COLS];
+                        for (int i = 0; i < COLS; i++) frow[i] = rnd(0.25f);
+                        k_b4s_pack_row(frow, NB, r, b4s);
+                        k_b4as_pack_row(frow, NB, r, b4as);
+                        k_vq2s_pack_row(frow, NB, r, vq2s);
+                        k_vq3s_pack_row(frow, NB, r, vq3s);
+                    }
+                    static uint8_t rot[T8][NB * ROTATED_BLOCK] __attribute__((aligned(16)));    // what VQ2S and VQ3S read instead, and the 8-bit activations it stands for
+                    static float xrot[T8 * COLS];
+                    for (int t = 0; t < T8; t++) {
+                        const int8_t *code = (const int8_t *)rot[t]; float *size = (float *)(rot[t] + COLS);
+                        k_quant_rotated(xf + t * COLS, NB, (int8_t *)rot[t], size);
+                        for (int i = 0; i < COLS; i++) xrot[t * COLS + i] = (float)code[i] * size[i / 32];
+                        k_wht32(xrot + t * COLS, COLS);
+                    }
+                    const int8_t *hr = (const int8_t *)rot[0]; const float *sr = (const float *)(rot[0] + COLS);
+                    #define CHECK_V3(NAME, TYPE, BUF, SEEN, DOTFN, MMFN) do { \
+                        bare_untile(TYPE, BUF, COLS, R29, w_v3); \
+                        for (int t = 0; t < T8; t++) for (int r = 0; r < R29; r++) { \
+                            double s = 0; for (int i = 0; i < COLS; i++) s += (double)w_v3[r * COLS + i] * (double)SEEN[t * COLS + i]; \
+                            ref[t * R29 + r] = (float)s; \
+                        } \
+                        DOTFN; check(NAME " dot", got, ref, R29, 5e-3f, 5e-3f); \
+                        MMFN;  check(NAME " mm ", got, ref, T8 * R29, 5e-3f, 5e-3f); \
+                        for (int t = 0; t < T16; t++) for (int r = 0; r < R29; r++) { \
+                            double s = 0; for (int i = 0; i < COLS; i++) s += (double)w_v3[r * COLS + i] * (double)x16[t * COLS + i]; \
+                            ref16[t * R29 + r] = (float)s; \
+                        } \
+                        bare_amx_qgemm(TYPE, BUF, R29, COLS, x16, COLS, T16, out16, R29); \
+                        check(NAME " amx", out16, ref16, T16 * R29, 1e-2f, 5e-2f); \
+                    } while (0)
+                    CHECK_V3("b4s ", TYPE_B4S,  b4s,  xq8,  k_b4s_dot_32x1(b4s, hi, xsc, NB, got, R29),   k_b4s_mm_32x8(b4s, pack8, NB, got, R29 * 4, R29));
+                    CHECK_V3("b4as", TYPE_B4AS, b4as, xq8,  k_b4as_dot_32x1(b4as, hi, xsc, NB, got, R29), k_b4as_mm_32x8(b4as, pack8, NB, got, R29 * 4, R29));
+                    CHECK_V3("vq2s", TYPE_VQ2S, vq2s, xrot, k_vq2s_dot_32x1(vq2s, hr, sr, NB, got, R29), k_vq2s_mm_32x8(vq2s, rot[0], NB, got, R29 * 4, R29));
+                    CHECK_V3("vq3s", TYPE_VQ3S, vq3s, xrot, k_vq3s_dot_32x1(vq3s, hr, sr, NB, got, R29), k_vq3s_mm_32x8(vq3s, rot[0], NB, got, R29 * 4, R29));
+                    #undef CHECK_V3
+                }
             }
         }
     }

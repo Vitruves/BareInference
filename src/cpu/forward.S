@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Unified ARM64 NEON forward pass for all model architectures (Qwen3, Qwen3.5, Gemma 4,
 // Llama, Qwen2, Mistral, Gemma 2/3, Phi-3, ...) and all GGML quantizations.
 //
@@ -64,15 +68,10 @@ u_matmul:
     b.lo    109f
     cmp     w9, #TYPE_MXFP4
     b.eq    109f
-    cmp     w9, #TYPE_VQ3
+    cmp     w9, #TYPE_B12
     b.hi    109f
-    // Route B4, B8 & BP4 batches (n >= AMX_FP_MIN) through Apple AMX FP16 (3x faster than NEON smmla!)
-    sub     w10, w9, #TYPE_B4
-    cmp     w10, #1
-    b.ls    99f
-    cmp     w9, #TYPE_BP4
-    b.ne    100f
-99: cmp     x23, #AMX_FP_MIN
+    // Route ALL .bare tiles (B2..B16, BP4, VQ2, VQ3) at n >= AMX_FP_MIN through Apple AMX FP16!
+    cmp     x23, #AMX_FP_MIN
     b.lo    100f
     ldr     x10, [x19, #E_AMX_LAYERS]
     cbnz    x10, 100f
@@ -111,8 +110,23 @@ u_matmul:
     b.ne    10045f
     b       _stage_matmul_vq2
 10045:cmp   w9, #TYPE_VQ3
-    b.ne    1005f
+    b.ne    10046f
     b       _stage_matmul_vq3
+10046:cmp   w9, #TYPE_B4S
+    b.ne    10047f
+    b       _stage_matmul_b4s
+10047:cmp   w9, #TYPE_B4AS
+    b.ne    10048f
+    b       _stage_matmul_b4as
+10048:cmp   w9, #TYPE_VQ2S
+    b.ne    10049f
+    b       _stage_matmul_vq2s
+10049:cmp   w9, #TYPE_VQ3S
+    b.ne    10050f
+    b       _stage_matmul_vq3s
+10050:cmp   w9, #TYPE_B12
+    b.ne    1005f
+    b       _stage_matmul_b12
 1005:cmp    w9, #TYPE_B4
     b.ne    101f
     b       _stage_matmul_b4
@@ -896,27 +910,41 @@ layer_loop:
     tst     x10, #31
     b.ne    480f
 
-    // Batched prefill: (q_tile, q_head) jobs so sibling threads share KV heads in L2!
-    // Frame (128 bytes): [sp+0..95] struct amx_fa_args, [sp+96]=n_head, [sp+104]=G, [sp+112]=total_jobs, [sp+120]=use_sme
+    // Batched prefill: a job is 32 tokens and the heads that share K and V, as many as have 512 values together.
+    // Frame (144 bytes): [sp+0..111] struct amx_fa_args, [sp+112]=n_head, [sp+120]=G, [sp+128]=total_jobs, [sp+136]=use_sme
     IS_HELPER
     b.hs    504f
-    sub     sp, sp, #128
+    sub     sp, sp, #144
     ldr     x11, [x9, #AF_BACKEND]
-    str     x11, [sp, #120]                 // use_sme
+    str     x11, [sp, #136]                 // use_sme
     ldp     x9, x10, [x20, #ML_N_HEAD]      // x9 = n_head, x10 = n_kv
     udiv    x11, x9, x10                    // G = n_head / n_kv
     add     x12, x23, #31
     lsr     x12, x12, #5                    // n_qtiles
-    mul     x13, x9, x12                    // total_jobs = n_head * n_qtiles
-    stp     x9, x11, [sp, #96]
-    str     x13, [sp, #112]
+    ldr     x13, [x20, #ML_HEAD]
+    mov     x14, #512
+    udiv    x14, x14, x13
+    cmp     x14, x11
+    csel    x14, x14, x11, lo               // heads of a job: a divisor of G
+0:  udiv    x15, x11, x14
+    msub    x15, x15, x14, x11
+    cbz     x15, 0f
+    sub     x14, x14, #1
+    b       0b
+0:  stp     xzr, x14, [sp, #96]             // args.sink, has_sink, heads
+    udiv    x13, x9, x14
+    mul     x13, x13, x12                   // total_jobs = n_head / heads * n_qtiles
+    stp     x9, x11, [sp, #112]
+    str     x13, [sp, #128]
 485:NEXT_JOB x25
-    ldr     x13, [sp, #112]
+    ldr     x13, [sp, #128]
     cmp     x25, x13
     b.hs    489f
-    ldp     x9, x11, [sp, #96]              // n_head, G
-    udiv    x26, x25, x9                    // q_tile
-    msub    x27, x26, x9, x25               // q_head = job % n_head
+    ldp     x9, x11, [sp, #112]             // n_head, G
+    ldr     x10, [sp, #104]
+    mul     x27, x25, x10                   // heads before this job, in all tiles
+    udiv    x26, x27, x9                    // q_tile
+    msub    x27, x26, x9, x27               // q_head, the first
     udiv    x28, x27, x11                   // kv_head = q_head / G
     lsl     x10, x26, #5                    // t0 = q_tile * 32
     sub     x11, x23, x10
@@ -937,13 +965,13 @@ layer_loop:
     lsl     x14, x14, #2
     stp     x13, x14, [sp, #32]             // q_stride_bytes, o_stride_bytes
     stp     x12, x11, [sp, #48]             // head_dim, br
-    ldr     x13, [sp, #(128 + F_POS)]
+    ldr     x13, [sp, #(144 + F_POS)]
     add     x13, x13, x10                   // pos0 = pos + t0
     ldp     x14, x15, [x20, #ML_WINDOW]     // window, ring
     str     x13, [sp, #64]
     stp     x14, x15, [sp, #72]
     ldr     w13, [x20, #ML_ATTN_SCALE]
-    ldr     x14, [sp, #(128 + F_MODEL)]
+    ldr     x14, [sp, #(144 + F_MODEL)]
     ldr     w14, [x14, #M_ATTN_CAP]
     stp     w13, w14, [sp, #88]             // scale, cap
     // Out = (MLF_ATTN_GATE ? M_A : E_H) + (t0 * E_WIDTH + q_head * head_dim) * 4 (WIDE/MWIDE clobber x9)
@@ -952,7 +980,7 @@ layer_loop:
     b.ne    486f
     WIDE    x14, E_H, x10
     b       487f
-486:ldr     x15, [sp, #(128 + F_MODEL)]
+486:ldr     x15, [sp, #(144 + F_MODEL)]
     MWIDE   x14, x15, M_A, x10
 487:mul     x13, x27, x12
     add     x14, x14, x13, lsl #2
@@ -962,10 +990,10 @@ layer_loop:
     CACHE_SLOT x15, ML_VC, x28, xzr
     stp     x14, x15, [sp, #8]              // args.k, args.v
     mov     x0, sp
-    ldr     x1, [sp, #120]                  // use_sme
+    ldr     x1, [sp, #136]                  // use_sme
     bl      _k_amx_flash_attn_prefill
     b       485b
-489:add     sp, sp, #128
+489:add     sp, sp, #144
 504:END_STAGE
     BARRIER
     b       51f
@@ -1091,7 +1119,74 @@ layer_gdn:
     UMAT    ML_PLE_GATE, MB_PLE_GATE, x25, x26, x9, x10
     NEXT_MATRIX ML_O
 
-    // Per token: conv4, SiLU, L2 norm of Q and K, decay & beta gates
+    // Per token: conv4, SiLU, L2 norm of Q and K, decay & beta gates (parallelized by 1024-ch chunks at n == 1!)
+    cmp     x23, #1
+    b.ne    60f
+    ldr     x28, [sp, #F_MODEL]
+    ldr     x27, [x28, #M_GDN_CH]
+    cmp     x27, #1024
+    b.ls    60f
+    add     x26, x27, #1023
+    lsr     x26, x26, #10                   // n_chunks = ceil(gdn_ch / 1024)
+601:NEXT_JOB x25
+    cmp     x25, x26
+    b.hi    66f
+    b.eq    605f
+    lsl     x25, x25, #10                   // off_ch = job * 1024
+    sub     x27, x27, x25
+    mov     x9, #1024
+    cmp     x27, x9
+    csel    x27, x27, x9, lo                // cnt_ch = min(1024, gdn_ch - off_ch)
+    mov     x10, #0
+    bl      gdn_conv_row
+    add     x0, x11, x25, lsl #2
+    mov     x10, #1
+    bl      gdn_conv_row
+    add     x1, x11, x25, lsl #2
+    mov     x10, #2
+    bl      gdn_conv_row
+    add     x2, x11, x25, lsl #2
+    ldr     x3, [x19, #E_H]
+    add     x3, x3, x25, lsl #2
+    ldr     x4, [x20, #ML_Q_NORM]
+    add     x4, x4, x25, lsl #4             // w_conv + off_ch * 16
+    mov     x5, x27                         // cnt_ch
+    ldr     x6, [x28, #M_A]
+    add     x6, x6, x25, lsl #2             // dst + off_ch * 4
+    bl      _k_conv4
+    ldr     x0, [x28, #M_A]
+    add     x0, x0, x25, lsl #2
+    ldr     x1, [x28, #M_ONES]
+    mov     x2, x27
+    bl      _k_swiglu
+    // L2 norm for any Q/K heads in [off_ch, off_ch + cnt_ch)
+    ldr     x9, [x28, #M_GDN_KH]
+    lsl     x9, x9, #8                      // 2 * gdn_kh * 128
+    cmp     x25, x9
+    b.hs    604f
+    add     x10, x25, x27
+    cmp     x10, x9
+    csel    x10, x10, x9, lo
+    sub     x27, x10, x25
+    lsr     x27, x27, #7                    // n_qk_heads in this chunk
+    ldr     x10, [x28, #M_A]
+    add     x25, x10, x25, lsl #2
+603:mov     x0, x25
+    bl      _k_l2norm
+    add     x25, x25, #(GDN_DIM * 4)
+    subs    x27, x27, #1
+    b.ne    603b
+604:ldr     x27, [x28, #M_GDN_CH]
+    b       601b
+605:ldr     x0, [x19, #E_H2]
+    ldr     x9, [x28, #M_GDN_INNER]
+    add     x0, x0, x9, lsl #2              // alpha then beta
+    ldr     x1, [x28, #M_GB]
+    ldr     x2, [x28, #M_GDN_VH]
+    ldr     x3, [x20, #ML_K_NORM]           // dt_bias
+    ldr     x4, [x20, #ML_PLE_POST]         // ssm_a
+    bl      _qwen35_gates
+    b       601b
 60: NEXT_JOB x25
     cmp     x25, x23
     b.hs    66f
@@ -1196,7 +1291,58 @@ layer_gdn:
 72: END_STAGE
     BARRIER
 
-    // Per token: head RMSNorm + SiLU gate + quant
+    // Per token: head RMSNorm + SiLU gate + quant (parallelized by 8-head / 1024-float chunks at n == 1!)
+    cmp     x23, #1
+    b.ne    73f
+    ldr     x28, [sp, #F_MODEL]
+    ldr     x27, [x28, #M_GDN_VH]
+    cmp     x27, #8
+    b.ls    73f
+    add     x26, x27, #7
+    lsr     x26, x26, #3                    // n_chunks = ceil(gdn_vh / 8)
+731:NEXT_JOB x25
+    cmp     x25, x26
+    b.hs    75f
+    lsl     x25, x25, #3                    // off_h = job * 8
+    sub     x9, x27, x25
+    mov     x10, #8
+    cmp     x9, x10
+    csel    x9, x9, x10, lo                 // cnt_h = min(8, gdn_vh - off_h)
+    stp     x25, x9, [sp, #-16]!
+    ldr     x10, [x28, #M_A]
+    ldr     x11, [x28, #M_GDN_KH]
+    add     x10, x10, x11, lsl #10          // a_v base
+    add     x25, x10, x25, lsl #9           // a_v + off_h * 512
+    mov     x27, x24                        // per-thread scratch (<= 4 KB)
+    stp     x9, x26, [sp, #-16]!
+732:mov     x0, x27
+    mov     x1, x25
+    ldr     x2, [x20, #ML_GDN_NORM]
+    mov     x3, #GDN_DIM
+    ldr     s0, [x28, #M_RMS_EPS]
+    bl      _k_rmsnorm_eps
+    add     x25, x25, #(GDN_DIM * 4)
+    add     x27, x27, #(GDN_DIM * 4)
+    ldr     x9, [sp]
+    subs    x9, x9, #1
+    str     x9, [sp]
+    b.ne    732b
+    ldp     x9, x26, [sp], #16
+    ldp     x25, x9, [sp], #16              // restore off_h, cnt_h
+    lsl     x25, x25, #7                    // off_floats = off_h * 128 (mult of 1024!)
+    lsl     x27, x9, #7                     // cnt_floats = cnt_h * 128
+    ldr     x0, [x19, #E_H2]
+    add     x0, x0, x25, lsl #2
+    mov     x1, x24
+    mov     x2, x27
+    bl      _k_swiglu
+    ldr     x0, [x19, #E_H2]
+    add     x0, x0, x25, lsl #2
+    mov     x1, x25                         // off_floats
+    lsr     x2, x27, #5                     // nb_chunk
+    bl      _stage_quant_chunk
+    ldr     x27, [x28, #M_GDN_VH]
+    b       731b
 73: NEXT_JOB x25
     cmp     x25, x23
     b.hs    75f
@@ -1269,7 +1415,39 @@ mlp_block:
     UMAT    ML_UP, MB_UP, x25, x26, x9, x10
     NEXT_MATRIX ML_DOWN
 
-    // SwiGLU or GeGLU + quant
+    // SwiGLU or GeGLU + quant (parallelized by 2048-float chunks across P-cores at n == 1!)
+    cmp     x23, #1
+    b.ne    80f
+    ldr     x27, [x20, #ML_FF]
+    cmp     x27, #2048
+    b.ls    80f
+    add     x28, x27, #2047
+    lsr     x28, x28, #11                   // n_chunks = ceil(ff / 2048)
+801:NEXT_JOB x25
+    cmp     x25, x28
+    b.hs    82f
+    lsl     x25, x25, #11                   // off_floats = job * 2048
+    sub     x26, x27, x25
+    mov     x9, #2048
+    cmp     x26, x9
+    csel    x26, x26, x9, lo                // cnt_floats = min(2048, ff - off)
+    ldr     x0, [x19, #E_H]
+    ldr     x1, [x19, #E_H2]
+    add     x0, x0, x25, lsl #2
+    add     x1, x1, x25, lsl #2
+    mov     x2, x26
+    ldr     x9, [sp, #F_MODEL]
+    ldr     w9, [x9, #M_ACT]
+    cbnz    w9, 802f
+    bl      _k_swiglu
+    b       803f
+802:bl      _k_geglu
+803:ldr     x0, [x19, #E_H]
+    add     x0, x0, x25, lsl #2
+    mov     x1, x25                         // off_floats
+    lsr     x2, x26, #5                     // nb_chunk
+    bl      _stage_quant_chunk
+    b       801b
 80: NEXT_JOB x25
     cmp     x25, x23
     b.hs    82f

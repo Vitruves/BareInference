@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Kimi K3 and K3.1. Most layers are delta attention (gdn.c), every few layers latent attention where nothing is rotated (mla.c);
 // in K3.1 it reads only the positions that an indexer picks. Every block of layers starts a new sum of what its layers add, and
 // each layer reads a mix of the sums of the blocks before and of the current one (depth.c). Experts work on a narrower row than

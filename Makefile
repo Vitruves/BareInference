@@ -1,5 +1,9 @@
-# BareInference build configuration (Apple Silicon M2/M3/M4+)
-# Override on command line, e.g.: make -j8 CPU=apple-m2 LTO=0  |  make install PREFIX=~/.local
+# BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+# This file is public so that it can be read. It is not open source: without a prior written permission, the
+# BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+# any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
+# BareInference build configuration (Apple Silicon)
+# Override on command line, e.g.: make -j8 CPU=apple-m1 LTO=0 (after make clean)  |  make install PREFIX=~/.local
 
 CPU      ?= native
 LTO      ?= thin
@@ -25,7 +29,7 @@ LDFLAGS  = -O3 -mcpu=$(CPU) $(LTO_FLAG) -Wl,-dead_strip
 METAL    = -O3 -std=metal3.2 -ffast-math -ffp-contract=fast \
            -fmetal-math-mode=fast -fmetal-math-fp32-functions=fast \
            -Wall -Wno-parentheses -Ibuild/gen
-LIBS     = -framework CoreFoundation -framework Metal -lobjc
+LIBS     = -framework CoreFoundation -framework Metal -lobjc -ledit
 
 GEN_S    = build/gen/bk_neon.S
 GEN_H    = build/gen/bk_metal.h
@@ -36,27 +40,35 @@ AIR      = $(patsubst %.metal,build/%.air,$(wildcard src/gpu/*.metal))
 
 all: bare build/gpu.archive
 
+# What objects were built for: another CPU or LTO builds them again, so that no file mixes two
+build/target: FORCE
+	@mkdir -p build
+	@echo '$(CPU) $(LTO)' | cmp -s - $@ || echo '$(CPU) $(LTO)' > $@
+FORCE:
+
 $(GEN_S): src/dsl/kernels.bk src/dsl/bkc.py
 	@mkdir -p build/gen
 	python3 src/dsl/bkc.py src/dsl/kernels.bk $(GEN_S) $(GEN_H)
 $(GEN_H): $(GEN_S)
 	@touch $@
 
-build/gen/bk_neon.S.o: $(GEN_S) Makefile
+build/gen/bk_neon.S.o: $(GEN_S) Makefile build/target
 	clang $(ASFLAGS) -MMD -MP -c $< -o $@
 
 bare: $(OBJ) build/src/main.c.o
 	clang $(LDFLAGS) $^ $(LIBS) -o $@
 
-build/%.c.o: %.c Makefile
+build/%.c.o: %.c Makefile build/target
 	@mkdir -p $(@D)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 
-build/%.S.o: %.S Makefile
+build/%.S.o: %.S Makefile build/target
 	@mkdir -p $(@D)
 	clang $(ASFLAGS) -MMD -MP -c $< -o $@
 build/src/gpu/metal_pass.S.o: build/gpu.metallib
 
+# The IQ decode reductions follow the CPU FMAs and pairwise sums exactly.
+build/src/gpu/decode.air: METAL = -O3 -std=metal3.2 -fmetal-math-mode=safe -ffp-contract=off -Wall -Wno-parentheses
 build/%.air: %.metal src/gpu/formats.h src/format/iq2.h src/format/iq3.h $(GEN_H) Makefile
 	@mkdir -p $(@D)
 	xcrun metal $(METAL) -c $< -o $@
@@ -69,8 +81,18 @@ build/src/gpu/%.agx.S.o: src/gpu/%.agx.S src/gpu/agx.h Makefile
 build/agx: tools/agx.m $(AGX_S:%=build/%.o) Makefile
 	@mkdir -p $(@D)
 	clang -O3 -mcpu=$(CPU) -Wall -Wextra -fobjc-arc -framework Foundation -framework Metal tools/agx.m $(AGX_S:%=build/%.o) -o $@
+# Compile for the local GPU, even when there is no hand-written AGX loop
+# for its family. An archive miss still uses the embedded Metal library.
+METAL_TOOLS = mt=$$(dirname "$$(xcrun -f metal)"); arch=$$("$$mt/metal-arch" --default 2>/dev/null)
+METAL_TT = "$$mt/metal-tt" -arch "$$arch" -macos-version-min "$$(sw_vers -productVersion)" -o $@.tmp $(@:.archive=.mtlp-json)
 build/gpu.archive: build/agx build/gpu.metallib
-	build/agx build/gpu.metallib $@ || rm -f $@
+	@$(METAL_TOOLS); \
+	if [ -n "$$arch" ] && [ -x "$$mt/metal-tt" ] && build/agx --plan-all build/gpu.metallib build/gpu.mtlp-json && $(METAL_TT); then \
+	    if [ "$$arch" = applegpu_g15g ] && cp $@.tmp $@.agx && build/agx --patch build/gpu.metallib $@.agx; then mv -f $@.agx $@.tmp; fi; \
+	    rm -f $@.agx; mv -f $@.tmp $@; \
+	else \
+	    rm -f $@.tmp; build/agx build/gpu.metallib $@ || rm -f $@; \
+	fi
 
 # ---- Install / Uninstall ----
 
@@ -108,23 +130,54 @@ uninstall:
 	fi
 	@echo "Uninstalled bare from $(DESTDIR)$(PREFIX)"
 
+# A release runs on other Macs than this one: M2 and later, or with CPU=apple-m1 on the command line all of them
+DIST_CPU := $(if $(filter command line,$(origin CPU)),$(CPU),apple-m2)
+dist:
+	@$(MAKE) CPU=$(DIST_CPU) all
+	@rm -rf build/dist && mkdir -p build/dist
+	@cp bare LICENSE THIRD_PARTY.md build/dist/
+	@if [ -f build/gpu.archive ]; then cp build/gpu.archive build/dist/; fi
+	@tar -czf build/bare-macos-arm64.tar.gz -C build/dist .
+	@(cd build && shasum -a 256 bare-macos-arm64.tar.gz > SHA256SUMS)
+	@rm -rf build/dist
+	@echo "Packaged:"
+	@echo "  build/bare-macos-arm64.tar.gz"
+	@echo "  build/SHA256SUMS"
+
 audit: all
 	./bare audit
 
 # ---- Tests (independent: make -j4 test) ----
 
 test: test-kernels test-gpu test-tokens test-logits test-screen test-amx test-packed test-stress
+# A head that guesses tokens, on small random models: the same logits as without it, to the last bit. Needs numpy
+test-mtp: build/mtp build/long build/test_stream
+	python3 tests/mtp.py build/mini IQ2_S IQ3_S IQ3_XXS Q4_K Q6_K Q4_0 F16 Q8_0
+	build/mtp build/mini/*.gguf
+	build/long --short build/mini/mtp-IQ2_S.gguf
+	build/test_stream build/mini/mtp-IQ2_S.gguf
+# Long passes of models with experts, on small random models: the logits of passes of 128 tokens, on the CPU, the GPU and from the disk. Needs numpy
+test-long: build/long build/gpu.archive
+	python3 tests/moe.py build/moe Q4_0 Q8_0 Q4_K IQ2_S F16
+	build/long build/moe/*.gguf
 test-stress: build/stress
 	build/stress $(MODEL)
 	build/stress $(MODEL) fast
-test-kernels: build/test_kernels
+test-kernels: build/test_kernels build/test_arch
 	build/test_kernels
-test-gpu: build/test_gpu
-	build/test_gpu
+	build/test_arch
+build/test_gpu.archive: build/agx build/gpu.metallib
+	@$(METAL_TOOLS); \
+	if [ -n "$$arch" ] && [ -x "$$mt/metal-tt" ] && build/agx --plan-all build/gpu.metallib build/test_gpu.mtlp-json && $(METAL_TT); then \
+	    mv -f $@.tmp $@; \
+	else rm -f $@.tmp $@; fi
+test-gpu: build/test_gpu build/test_gpu.archive build/test_decode build/gpu.archive
+	build/test_gpu $(wildcard build/test_gpu.archive)
+	build/test_decode
 test-tokens test-logits test-screen test-amx test-packed: test-%: build/compare
 	build/compare $* $(MODEL)
 
-build/test_kernels build/stress: build/%: tests/%.c $(OBJ)
+build/test_kernels build/test_arch build/test_decode build/test_stream build/stress build/mtp build/long: build/%: tests/%.c $(OBJ)
 	clang $(CFLAGS) $(LDFLAGS) $^ $(LIBS) -o $@
 build/test_gpu: tests/test_gpu.m $(OBJ)
 	clang $(CFLAGS) $(LDFLAGS) -Wno-missing-field-initializers -fobjc-arc $^ -framework CoreFoundation -framework Metal -framework Foundation -o $@
@@ -153,11 +206,14 @@ help:
 	@printf "  make bare            Build ./bare only\n"
 	@printf "  make install         Build and install bare, gpu.archive, and fish/zsh/bash completions\n"
 	@printf "  make uninstall       Remove installed bare, gpu.archive, and completions\n"
+	@printf "  make dist            Package build/bare-macos-arm64.tar.gz + SHA256SUMS for GitHub Releases, built for M2 and later\n"
 	@printf "  make audit           Run './bare audit' (CPU/SIMD/AMX/GPU precision self-test)\n"
 	@printf "  make test            Run full test suite (kernels, GPU, compare vs llama.cpp, stress)\n"
 	@printf "  make test-kernels    Test CPU NEON/AMX/tile kernels against double precision\n"
 	@printf "  make test-gpu        Test all Metal & AGX GPU kernels against double precision\n"
 	@printf "  make test-stress     Multi-threaded P+E helper stress test\n"
+	@printf "  make test-mtp        Same logits with and without the head that guesses tokens (Qwen4)\n"
+	@printf "  make test-long       Same logits in long passes, for models with experts\n"
 	@printf "  make clean           Remove ./bare and build/\n"
 	@printf "  make help            Show this help\n\n"
 	@printf "Variables (current defaults):\n"
@@ -172,4 +228,4 @@ help:
 	@printf "  METAL   = %s\n" "$(METAL)"
 
 -include $(shell find build -name '*.d' 2>/dev/null)
-.PHONY: all install uninstall audit test test-kernels test-gpu test-tokens test-logits test-screen test-amx test-packed test-stress clean help
+.PHONY: FORCE all install uninstall dist audit test test-kernels test-gpu test-tokens test-logits test-screen test-amx test-packed test-stress test-mtp test-long clean help

@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Hyper-connections: hc.h
 #include "hc.h"
 #include "vexp.h"
@@ -5,91 +9,38 @@
 #include <stdio.h>
 #include <string.h>
 
-// ---- kernels. One pass over all streams: 16 floats of each stay in registers.
-#define INLINE static inline __attribute__((always_inline))
-INLINE void read_n(float *out, const float *x, const float *w, int64_t hc, int64_t n) {
-    for (int64_t i = 0; i < n; i += 16) {
-        float32x4x4_t s = vld1q_f32_x4(x + i);
-        for (int k = 0; k < 4; k++) s.val[k] = vmulq_n_f32(s.val[k], w[0]);
-        for (int64_t j = 1; j < hc; j++) {
-            float32x4x4_t v = vld1q_f32_x4(x + j * n + i);
-            for (int k = 0; k < 4; k++) s.val[k] = vfmaq_n_f32(s.val[k], v.val[k], w[j]);
-        }
-        vst1q_f32_x4(out + i, s);
-    }
-}
-void k_hc_read(float *out, const float *x, const float *w, int64_t hc, int64_t n) {
-    if (hc == 4) read_n(out, x, w, 4, n); else if (hc == 3) read_n(out, x, w, 3, n); else read_n(out, x, w, hc, n);
-}
-INLINE float write_n(float *x, const float *y, const float *w, const float *mix, int64_t hc, int64_t n) {
+void arch_quant_chunk(engine *e, int64_t *stage, float *scratch, int64_t n,
+                      const float *src, int64_t off_floats, int64_t nb_chunk, int64_t token);
+static _Thread_local const hclow *hcl_packed;
+static _Thread_local int64_t hcl_packed_n;
+
+// ---- kernels: the passes are in vec.S
+void k_hc_read(float *out, const float *x, const float *w, int64_t hc, int64_t n) { k_mix_rows(out, x, n, w, hc, n); }
+// Any number of streams with a mix, 8 floats of each at a time
+static float write_n(float *x, const float *y, const float *w, const float *mix, int64_t hc, int64_t n) {
     float32x4_t s0 = vdupq_n_f32(0), s1 = s0;
     for (int64_t i = 0; i < n; i += 8) {
         float32x4_t a[8], b[8], y0 = vld1q_f32(y + i), y1 = vld1q_f32(y + i + 4);
         for (int64_t j = 0; j < hc; j++) { a[j] = vld1q_f32(x + j * n + i); b[j] = vld1q_f32(x + j * n + i + 4); }
         for (int64_t d = 0; d < hc; d++) {
             float32x4_t u = vmulq_n_f32(y0, w[d]), v = vmulq_n_f32(y1, w[d]);
-            if (mix) for (int64_t j = 0; j < hc; j++) { u = vfmaq_n_f32(u, a[j], mix[d * hc + j]); v = vfmaq_n_f32(v, b[j], mix[d * hc + j]); }
-            else { u = vaddq_f32(u, a[d]); v = vaddq_f32(v, b[d]); }
+            for (int64_t j = 0; j < hc; j++) { u = vfmaq_n_f32(u, a[j], mix[d * hc + j]); v = vfmaq_n_f32(v, b[j], mix[d * hc + j]); }
             vst1q_f32(x + d * n + i, u); vst1q_f32(x + d * n + i + 4, v);
             s0 = vfmaq_f32(s0, u, u); s1 = vfmaq_f32(s1, v, v);
         }
     }
     return vaddvq_f32(vaddq_f32(s0, s1));
 }
-// 4 streams, the usual case: the weights stay in registers too, and 8 sums keep the chain of additions short
-static float write_4(float *x, const float *y, const float *w, const float *mix, int64_t n) {
-    float32x4_t m[4], vw = vld1q_f32(w), s[4] = {vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0)}, r[4] = {s[0], s[0], s[0], s[0]};
-    for (int d = 0; d < 4; d++) m[d] = vld1q_f32(mix + 4 * d);
-    for (int64_t i = 0; i < n; i += 8) {
-        float32x4_t a[4], b[4], y0 = vld1q_f32(y + i), y1 = vld1q_f32(y + i + 4);
-        for (int j = 0; j < 4; j++) { a[j] = vld1q_f32(x + j * n + i); b[j] = vld1q_f32(x + j * n + i + 4); }
-#define TO(d) { \
-            float32x4_t u = vmulq_laneq_f32(y0, vw, d), v = vmulq_laneq_f32(y1, vw, d); \
-            u = vfmaq_laneq_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(u, a[0], m[d], 0), a[1], m[d], 1), a[2], m[d], 2), a[3], m[d], 3); \
-            v = vfmaq_laneq_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(v, b[0], m[d], 0), b[1], m[d], 1), b[2], m[d], 2), b[3], m[d], 3); \
-            vst1q_f32(x + d * n + i, u); vst1q_f32(x + d * n + i + 4, v); \
-            s[d] = vfmaq_f32(s[d], u, u); r[d] = vfmaq_f32(r[d], v, v); }
-        TO(0) TO(1) TO(2) TO(3)
-#undef TO
-    }
-    for (int d = 0; d < 4; d++) s[d] = vaddq_f32(s[d], r[d]);
-    return vaddvq_f32(vaddq_f32(vaddq_f32(s[0], s[1]), vaddq_f32(s[2], s[3])));
-}
 float k_hc_write(float *x, const float *y, const float *w, const float *mix, int64_t hc, int64_t n) {
     if (hc > 8) bare_fail("%lld residual streams: at most 8", hc, 0);
-    if (hc == 4 && mix) return write_4(x, y, w, mix, n);
-    return hc == 3 && mix ? write_n(x, y, w, mix, 3, n) : write_n(x, y, w, mix, hc, n);
-}
-void k_hc_gated(float *out, const float *v, const float *up, int64_t hc, int64_t s, int64_t n) {
-    float32x4_t one = vdupq_n_f32(1.0f);
-    for (int64_t i = 0; i < n; i += 16) {
-        float32x4x4_t o = {{vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0)}};
-        for (int64_t j = 0; j < hc; j++) {
-            float32x4x4_t a = vld1q_f32_x4(v + j * s + i), g = vld1q_f32_x4(up + j * s + i);
-            for (int k = 0; k < 4; k++) o.val[k] = vaddq_f32(o.val[k], vdivq_f32(a.val[k], vaddq_f32(one, v_exp(vnegq_f32(g.val[k])))));
-        }
-        for (int k = 0; k < 4; k++) o.val[k] = vmulq_n_f32(o.val[k], 1.0f / (float)hc);
-        vst1q_f32_x4(out + i, o);
-    }
+    if (mix) return hc == 4 ? k_hc_mix4(x, y, w, mix, (size_t)n) : write_n(x, y, w, mix, hc, n);
+    float s = 0;
+    for (int64_t d = 0; d < hc; d++) s += k_axpy_squares(x + d * n, y, (size_t)n, w[d]);
+    return s;
 }
 void k_hc_norm(float *v, float *x, const float *y, float w, const float *gamma, int64_t n, float eps) {
-    float32x4_t s[4] = {vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0)};
-    for (int64_t i = 0; i < n; i += 16) {
-        float32x4x4_t a = vld1q_f32_x4(x + i);
-        if (y) {
-            float32x4x4_t b = vld1q_f32_x4(y + i);
-            for (int k = 0; k < 4; k++) a.val[k] = vfmaq_n_f32(a.val[k], b.val[k], w);
-            vst1q_f32_x4(x + i, a);
-        }
-        for (int k = 0; k < 4; k++) s[k] = vfmaq_f32(s[k], a.val[k], a.val[k]);
-    }
-    if (!v) return;
-    float r = 1.0f / sqrtf(vaddvq_f32(vaddq_f32(vaddq_f32(s[0], s[1]), vaddq_f32(s[2], s[3]))) / (float)n + eps);
-    for (int64_t i = 0; i < n; i += 16) {
-        float32x4x4_t a = vld1q_f32_x4(x + i), g = vld1q_f32_x4(gamma + i);
-        for (int k = 0; k < 4; k++) a.val[k] = vmulq_f32(vmulq_n_f32(a.val[k], r), g.val[k]);
-        vst1q_f32_x4(v + i, a);
-    }
+    float s = y ? k_axpy_squares(x, y, (size_t)n, w) : v ? k_dotf(x, x, (size_t)n) : 0;
+    if (v) k_mul_scale(v, x, gamma, (size_t)n, 1.0f / sqrtf(s / (float)n + eps));
 }
 // m[b][a]: softmax over a, then sums over b and sums over a become 1 in turn. Only the scales r[b] and c[a] are iterated.
 void k_hc_sinkhorn(float *m, int64_t steps, float soft_eps, float sum_eps) {
@@ -131,7 +82,7 @@ static void open_job(actx *c, int64_t t, void *p) {
     h->ss[t] = (float)h->hc * k_dotf(c->a->x + t * w, c->a->x + t * w, (size_t)w);
     if (h->late) for (int64_t s = 0; s < h->hc; s++) h->late[t * h->hc + s] = s == 0;
 }
-void a_hc_open(actx *c, hcs *h) { a_for(c, c->n, open_job, h); }
+void a_hc_open(actx *c, hcs *h) { hcl_packed = NULL; a_for(c, c->n, open_job, h); }
 
 static const char *name(char *buf, const char *part, const char *end) { snprintf(buf, 96, "%s%s", part, end); return buf; }
 hcgate a_hc_gate(arch *a, const hcs *h, int64_t il, const char *part, int64_t rows) {
@@ -203,21 +154,35 @@ hclow a_hcl_gate(arch *a, hcs *h, int64_t il, const char *part, int64_t rank) {
     g.down = a_mat(a, il, name(b, part, "_down_inject.weight"), h->xs, rank + h->hc, 0);
     if (!g.down.w) {
         g.down = a_mat(a, il, name(b, part, "_down.weight"), h->xs, rank, 1);
-        g.inject = a_mat(a, il, name(b, part, "_inject.weight"), h->xs, h->hc, il >= 0);
+        g.inject = a_mat(a, il, name(b, part, "_inject.weight"), h->xs, h->hc, il >= 0 && il < a->n_layer);
     }
     g.up = a_mat(a, il, name(b, part, "_up.weight"), rank, h->xs, 1);
     return g;
 }
-typedef struct { hcs *h; const hclow *g; const float *y; float *out; } larg;
+typedef struct { hcs *h; const hclow *g; const float *y; float *out; int pack; } larg;
 static void norm_job(actx *c, int64_t j, void *arg) {
     const larg *p = arg;
     hcs *h = p->h;
-    int64_t t = j / h->hc, s = j % h->hc, at = t * h->xs + s * c->a->n_embd;
-    k_hc_norm(p->g ? h->v + at : NULL, h->x + at, p->y ? p->y + t * c->a->n_embd : NULL, p->y ? h->g[t * h->gs + h->gs - h->hc + s] : 0,
-              p->g ? p->g->gamma + s * c->a->n_embd : NULL, c->a->n_embd, h->eps);
+    int64_t w = c->a->n_embd, t = j / h->hc, s = j % h->hc, at = t * h->xs + s * w;
+    k_hc_norm(p->g ? h->v + at : NULL, h->x + at, p->y ? p->y + t * w : NULL, p->y ? h->g[t * h->gs + h->gs - h->hc + s] : 0,
+              p->g ? p->g->gamma + s * w : NULL, w, h->eps);
+    if (p->pack) arch_quant_chunk(c->e, c->stage, c->scratch, c->n, h->v + at, s * w, w / 32, t);
 }
-void a_hcl_norm(actx *c, hcs *h, const hclow *g) { a_for(c, c->n * h->hc, norm_job, &(larg){.h = h, .g = g}); }
-void a_hcl_post(actx *c, hcs *h, const float *y, const hclow *next) { a_for(c, c->n * h->hc, norm_job, &(larg){.h = h, .g = next, .y = y}); }
+static int can_pack_hcl(const actx *c, const hclow *g) {
+    return g && !(c->a->n_embd & 1023) && (c->n == 1 || (c->n <= FEW_TOKENS && c->e->few));
+}
+void a_hcl_norm(actx *c, hcs *h, const hclow *g) {
+    int pack = can_pack_hcl(c, g);
+    a_for(c, c->n * h->hc, norm_job, &(larg){.h = h, .g = g, .pack = pack});
+    hcl_packed = pack ? g : NULL;
+    hcl_packed_n = c->n;
+}
+void a_hcl_post(actx *c, hcs *h, const float *y, const hclow *next) {
+    int pack = can_pack_hcl(c, next);
+    a_for(c, c->n * h->hc, norm_job, &(larg){.h = h, .g = next, .y = y, .pack = pack});
+    hcl_packed = pack ? next : NULL;
+    hcl_packed_n = c->n;
+}
 // the weights that write go to the end of the row: the next gate starts at its front
 static void low_job(actx *c, int64_t t, void *arg) {
     (void)c;
@@ -237,7 +202,8 @@ static void gated_job(actx *c, int64_t j, void *arg) {      // a single token is
 }
 void a_hcl_pre(actx *c, hcs *h, const hclow *g, float *out) {
     larg p = {.h = h, .g = g, .out = out};
-    a_prep(c, h->v, h->xs, h->xs);
+    if (hcl_packed == g && hcl_packed_n == c->n) hcl_packed = NULL;
+    else a_prep(c, h->v, h->xs, h->xs);
     a_mulp(c, &g->down, h->g, h->gs);
     if (g->inject.w) a_mulp(c, &g->inject, h->g + g->rank, h->gs);
     a_ahead(c, &g->up);

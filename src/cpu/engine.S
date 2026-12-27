@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Threads, and the stages that forward passes are made of. The passes are in src/models/.
 //
 // Every thread runs the whole forward pass. A stage is a list of jobs handed out by an atomic
@@ -14,26 +18,12 @@
 
 // ---------------------------------------------------------------- threads
 
-// Helpers, on the efficiency cores, compute rows of matrices along with the others, but nobody waits for them. A
+// Helpers, on the efficiency cores, compute rows of matrices along with the others. A
 // helper describes its job in its scratch, computes the rows aside, then takes the description back and only then
 // copies them to their place. Whoever arrives last at a barrier takes back the jobs that helpers still hold, and does
-// them. A helper that the system stopped for long finds its job gone, and counters marked for another pass.
-#define H_GEN   0                           // scratch of a helper: the generation it is in,
-#define H_PASS  8                           // its pass,
-#define H_SEQ   16                          // number of its last job,
-#define H_JOB   128                         // the job,
-#define H_OUT   256                         // and its results
-#define H_MAX   512
-#define H_ROW   1024                        // room for a row of floats, in the scratch of any thread
-#define J_ID    0                           // a job: its number, 0 when nobody holds it,
-#define J_RUN   8                           // what computes it (x0 job, x1 results, x2 their maximum),
-#define J_BLOCKS 16                         // blocks per row,
-#define J_STEP  24                          // rows per job of a helper,
-#define J_W     32                          // first row, where the results go, number of rows, where the maximum goes
-#define J_OUT   40
-#define J_ROWS  48
-#define J_MAX   56
-#define J_SIZE  64
+// them, except for jobs reading the current routing plan. A helper that
+// the system stopped for long finds its job gone, and counters marked for another pass.
+// The scratch of a helper (H_) and a job (J_): stage.h
 
 // Two-phase adaptive wait on [x10] (E_GEN) until it compares \cond to x11:
 //   1. Fast timed spin (~61 us for P-cores with shift=14, ~30 us for helpers with shift=15)
@@ -175,7 +165,7 @@ _stage_ahead:
 // Does the jobs that helpers hold, until none is left.
 .p2align 4
 take_back:
-    stp     x29, x30, [sp, #-128]!
+    stp     x29, x30, [sp, #-(64 + J_SIZE)]!
     mov     x29, sp
     stp     x25, x26, [sp, #16]
     stp     x27, x28, [sp, #32]
@@ -191,9 +181,13 @@ take_back:
     ldr     x26, [x19, #E_HELPERS]
 2:  ldar    x27, [x25]
     cbz     x27, 3f
+    add     x9, x25, #64
     ld1     {v0.2d-v3.2d}, [x25]
+    ld1     {v4.2d-v6.2d}, [x9]
     add     x0, sp, #64
+    add     x9, sp, #128
     st1     {v0.2d-v3.2d}, [x0]
+    st1     {v4.2d-v6.2d}, [x9]
     mov     x9, x27
     casal   x9, xzr, [x25]                  // still the same job: then the copy is right, and ours
     cmp     x9, x27
@@ -202,6 +196,7 @@ take_back:
     ldr     x9, [x0, #J_RUN]
     ldr     x1, [x0, #J_OUT]
     ldr     x2, [x0, #J_MAX]
+    ldr     x3, [x0, #J_APART]
     blr     x9
     add     x9, x19, #E_BUSY
     mov     x10, #-1
@@ -242,7 +237,7 @@ take_back:
     ldaddal x10, x11, [x9]
 5:  ldp     x25, x26, [sp, #16]
     ldp     x27, x28, [sp, #32]
-    ldp     x29, x30, [sp], #128
+    ldp     x29, x30, [sp], #(64 + J_SIZE)
     ret
 
 // The rows of a matrix, shared by all threads. x0 = what computes a job, x1 = matrix, x2 = blocks per row, x3 = results,
@@ -250,6 +245,7 @@ take_back:
 // x8 = rows per job of a performance core, a multiple of 64. The efficiency cores are slower, but have their own way to memory.
 // x24 = scratch of the thread. Everybody waits for the last job, so when about two jobs per thread are left, the performance
 // cores take 32 rows at a time (128 bytes of results: no shared cache line), unless the maxima of 64 rows are wanted.
+// With E_FEW, d8 and d9 say for which tokens: J_FEW and J_APART, or 0 for the only one (arch_matmul). Not with maxima.
 .macro DESCRIBE step                        // the job at x27: up to step rows from x28
     madd    x9, x28, x21, x20
     add     x10, x23, x28, lsl #2
@@ -262,6 +258,7 @@ take_back:
     stp     x9, x10, [x27, #J_ROWS]
 .endm
 .p2align 4
+.globl share_rows
 share_rows:
     PROLOGUE
     sub     sp, sp, #(J_SIZE + 16)
@@ -271,9 +268,35 @@ share_rows:
     mov     x25, x7
     mov     x26, x4
     mov     x27, sp
-    IS_HELPER
+    mov     x12, #0
+    ldr     x9, [x19, #E_FEW]
+    cbz     x9, 0f
+    fmov    x12, d8
+    cbz     x12, 0f
+    cmn     x12, #1
+    b.eq    16f
+    fmov    x13, d9
+    mov     x14, x0
+    mov     x15, x6
+    tbnz    x12, #16, 0f                    // it takes both tokens itself (moe.S)
+    adr     x0, rows_few
+.macro DESCRIBE_FEW
+    stp     x12, x13, [x27, #J_FEW]
+    stp     x14, x15, [x27, #J_EACH]
+    str     x21, [x27, #J_RB]
+.endm
+0:  IS_HELPER
     b.hs    2f
+    // Publish the actual operation and extent in the same cache line as
+    // the counter. A late helper may have seen a different output path
+    // (one W2 screen versus a pair with a variable prefix, for example).
+    ldr     x9, [x19, #E_GEN]
+    stp     x0, x26, [x22, #C_RUN]
+    stp     x20, x23, [x22, #C_BASE]
+    add     x10, x22, #C_GEN
+    stlr    x9, [x10]
     stp     x0, x2, [x27, #J_RUN]
+    DESCRIBE_FEW
     str     x8, [sp, #J_SIZE]
     mov     x28, #0
     b       15f
@@ -286,6 +309,7 @@ share_rows:
     mov     x0, x27
     ldr     x1, [x27, #J_OUT]
     ldr     x2, [x27, #J_MAX]
+    ldr     x3, [x27, #J_APART]
     ldr     x9, [x27, #J_RUN]
     blr     x9
 15: cbnz    x25, 1b
@@ -298,8 +322,21 @@ share_rows:
     b       1b
 
 2:  sub     x22, x22, x10                   // the real counter
+    add     x10, x22, #C_GEN
+    ldar    x9, [x10]
+    ldr     x10, [x24, #H_GEN]
+    cmp     x9, x10
+    b.ne    9f
+    ldp     x9, x10, [x22, #C_RUN]
+    cmp     x9, x0
+    ccmp    x10, x26, #0, eq
+    ldp     x9, x10, [x22, #C_BASE]
+    ccmp    x9, x20, #0, eq
+    ccmp    x10, x23, #0, eq
+    b.ne    9f
     add     x27, x24, #H_JOB
     stp     x0, x2, [x27, #J_RUN]
+    DESCRIBE_FEW
     str     x6, [x27, #J_STEP]
 3:  ldr     x9, [x22]
     ldr     x14, [x24, #H_PASS]
@@ -348,6 +385,7 @@ share_rows:
 51: mov     x0, x27
     add     x1, x24, #H_OUT
     add     x2, x24, #H_MAX
+    mov     x3, #((H_MAX - H_OUT) / FEW_TOKENS)    // a helper takes 32 rows at most, unless it is for a single token
     ldr     x9, [x27, #J_RUN]
     blr     x9
     ldr     x9, [x24, #H_SEQ]
@@ -361,6 +399,23 @@ share_rows:
     str     q0, [x10], #16
     subs    x11, x11, #4
     b.hi    6b
+    ldrb    w13, [x27, #J_FEW]              // the results of the other tokens
+    subs    w13, w13, #1
+    b.le    62f
+    ldp     x10, x11, [x27, #J_OUT]
+    ldr     x14, [x27, #J_APART]
+    add     x12, x24, #H_OUT
+61: add     x10, x10, x14
+    add     x12, x12, #((H_MAX - H_OUT) / FEW_TOKENS)
+    mov     x15, #0
+63: ldr     q0, [x12, x15]
+    str     q0, [x10, x15]
+    add     x15, x15, #16
+    cmp     x15, x11, lsl #2
+    b.lo    63b
+    subs    w13, w13, #1
+    b.ne    61b
+62:
     cbz     x25, 8f
     ldr     s0, [x24, #H_MAX]
     ldr     x10, [x27, #J_MAX]
@@ -378,6 +433,10 @@ share_rows:
     b       3b
 9:  add     sp, sp, #(J_SIZE + 16)
     EPILOGUE
+16: fmov    x13, d9                         // arch_rows_of only asks how
+    stp     x0, x2, [x13]
+    str     x5, [x13, #16]
+    b       9b
 
 // What computes a job: x0 = job, x1 = results, x2 = where their maximum goes
 .macro JOB
@@ -397,6 +456,122 @@ share_rows:
     ldp     x29, x30, [sp], #64
     ret
 .endm
+// A few tokens: some rows for one, then for the next while they are in the first cache. So all formats go through the kernels for a
+// single token, with the same results to the last bit; what differs is the engine in x19, which has the activations of that token.
+// x3 bytes between the results of two tokens. x20 engine, x21 rows left, x22 W, x23 results, x25 tokens left, x26 job, x27 rows now
+.p2align 4
+rows_few:
+    PROLOGUE
+    sub     sp, sp, #(J_SIZE + 16)
+    str     x3, [sp, #J_SIZE]
+    mov     x20, x19
+    mov     x26, x0
+    ldr     x21, [x0, #J_ROWS]
+    ldr     x22, [x0, #J_W]
+    mov     x23, x1
+    ldr     x9, [x0, #J_BLOCKS]
+    str     x9, [sp, #J_BLOCKS]
+    ldr     x9, [x0, #J_FEW]
+    cmp     x9, #2                          // tokens 0 and 1
+    b.ne    1f
+    ldr     x9, [x0, #J_EACH]
+    adr     x10, rows_bf16_exact
+    cmp     x9, x10
+    b.ne    0f
+    tst     x21, #3
+    b.ne    1f
+    mov     x0, x22
+    ldr     x1, [x26, #J_RB]
+    ldr     x9, [x19, #E_ARCH]
+    ldr     x2, [x9, #M_XACT]
+    ldr     x9, [x19, #E_FEW]
+    ldr     x9, [x9, #E_ARCH]
+    ldr     x3, [x9, #M_XACT]
+    ldr     x4, [x26, #J_BLOCKS]
+    mov     x5, x23
+    ldr     x9, [sp, #J_SIZE]
+    add     x6, x23, x9
+    mov     x7, x21
+    bl      _k_bf16_dot4x2
+    b       3f
+0:  bl      kernel_both
+    cbz     x10, 1f
+    bl      both
+    blr     x10
+    b       3f
+1:  ldr     x27, [x26, #J_SOME]
+    cmp     x21, x27
+    csel    x27, x21, x27, lo
+    str     x22, [sp, #J_W]
+    str     x27, [sp, #J_ROWS]
+    ldr     x9, [x26, #J_FEW]
+    and     x25, x9, #0xff
+    lsr     x10, x9, #8                     // the first token
+    mov     x28, x23
+    mov     x19, x20
+    cbz     x10, 2f
+    ldr     x19, [x20, #E_FEW]
+    sub     x10, x10, #1
+    mov     x11, #E_SIZE
+    madd    x19, x10, x11, x19
+2:  mov     x0, sp
+    mov     x1, x28
+    ldr     x9, [x26, #J_EACH]
+    blr     x9
+    ldr     x9, [sp, #J_SIZE]
+    add     x28, x28, x9
+    add     x10, x19, #E_SIZE
+    cmp     x19, x20
+    ldr     x9, [x20, #E_FEW]
+    csel    x19, x9, x10, eq
+    subs    x25, x25, #1
+    b.ne    2b
+    ldr     x9, [x26, #J_RB]
+    madd    x22, x27, x9, x22
+    add     x23, x23, x27, lsl #2
+    subs    x21, x21, x27
+    b.ne    1b
+3:  add     sp, sp, #(J_SIZE + 16)
+    EPILOGUE
+// x9 = what computes rows for one token -> x10 = the kernel that unpacks them once for two tokens, or 0; x12 = where it reads the sums,
+// in widths. Changes nothing else.
+.globl kernel_both
+kernel_both:
+.macro BOTH rows, fn, sums
+    adr     x10, \rows
+    mov     x12, #\sums
+    cmp     x9, x10
+    ADDR    x10, \fn
+    b.eq    9f
+.endm
+    BOTH    rows_q8, _k_q8_dot2_rows, 3
+    BOTH    rows_q4_k, _k_q4_k_dot2_rows, 4
+    BOTH    rows_q5_k, _k_q5_k_dot2_rows, 4
+    BOTH    rows_q6_k, _k_q6_k_dot2_rows, 5
+    BOTH    rows_iq2_xxs, _k_iq2_xxs_dot2_rows, 0
+    BOTH    rows_iq2_xs, _k_iq2_xs_dot2_rows, 0
+    BOTH    rows_iq2_s, _k_iq2_s_dot2_rows, 0
+    BOTH    rows_iq3_xxs, _k_iq3_xxs_dot2_rows, 0
+    BOTH    rows_iq3_s, _k_iq3_s_dot2_rows, 0
+    mov     x10, #0
+9:  ret
+both:                                       // the arguments of a kernel for two tokens. x12: where the sums are, in widths
+    mov     x0, x22
+    ldr     x1, [x26, #J_RB]
+    ldr     x2, [x19, #E_PACK]
+    ldr     x11, [x19, #E_WIDTH]
+    add     x3, x2, x11
+    ldr     x4, [x26, #J_BLOCKS]
+    mov     x5, x23
+    mov     x6, x21
+    madd    x7, x11, x12, x2
+    ldr     x8, [x19, #E_FEW]
+    ldr     x8, [x8, #E_PACK]
+    sub     x8, x8, x2
+    ldr     x9, [sp, #J_SIZE]
+    add     x9, x23, x9
+    ret
+
 .p2align 4
 rows_q8:                                    // Q8_0
     JOB
@@ -527,6 +702,7 @@ rows_bp4:                                   // TYPE_BP4 (bkc.py pure tbl LUT-SIM
 
 ROWS_BARE_Q15 rows_b8,  B8_BLOCK,  _k_b8_dot_32x1
 ROWS_BARE_Q15 rows_b16, B16_BLOCK, _k_b16_dot_32x1
+ROWS_BARE_Q15 rows_b12, B12_BLOCK, _k_b12_dot_32x1
 ROWS_BARE_Q8  rows_b4,  B4_BLOCK,  _k_b4_dot_32x1
 ROWS_BARE_Q8  rows_b4a, B4A_BLOCK, _k_b4a_dot_32x1
 ROWS_BARE_Q8  rows_b2,  B2_BLOCK,  _k_b2_dot_32x1
@@ -537,8 +713,60 @@ ROWS_BARE_Q8  rows_b5,  B5_BLOCK,  _k_b5_dot_32x1
 ROWS_BARE_Q8  rows_b6,  B6_BLOCK,  _k_b6_dot_32x1
 ROWS_BARE_Q8  rows_vq2, VQ2_BLOCK, _k_vq2_dot_32x1
 ROWS_BARE_Q8  rows_vq3, VQ3_BLOCK, _k_vq3_dot_32x1
+// .bare v3 32x128 superblock tiles (x26 = nb32, tile stride = (nb32 >> 2) * blk_bytes)
+// rotated: the activation as k_quant_rotated leaves it, at 6 E_WIDTH
+.macro ROWS_BARE_128 name, blk_bytes, fn, rotated=0
 .p2align 4
-rows_q4_1:                                  // Q4_1 in-place (native NEON sdot + streaming prefetch)
+\name:
+    JOB
+1:  mov     x0, x25
+    lsr     x9, x26, #2                     // nb128 = nb32 / 4
+    mov     w10, #\blk_bytes
+    madd    x25, x9, x10, x25
+    ldr     x1, [x19, #E_PACK]
+    ldr     x9, [x19, #E_WIDTH]
+.if \rotated
+    add     x1, x1, x9, lsl #2
+    add     x1, x1, x9, lsl #1
+.endif
+    add     x2, x1, x9
+    mov     x3, x26                         // nb32
+    mov     x4, x27
+    cmp     x28, #32
+    mov     x5, #32
+    csel    x5, x28, x5, lo
+    bl      \fn
+    add     x27, x27, #128
+    subs    x28, x28, #32
+    b.hi    1b
+    JOB_END
+.endm
+ROWS_BARE_128 rows_b4s,  B4S_BLOCK,  _k_b4s_dot_32x1
+ROWS_BARE_128 rows_vq2s, VQ2S_BLOCK, _k_vq2s_dot_32x1, 1
+ROWS_BARE_128 rows_vq3s, VQ3S_BLOCK, _k_vq3s_dot_32x1, 1
+.p2align 4
+rows_b4as:                                  // TYPE_B4AS: uses precomputed act_sum at E_PACK + 4*E_WIDTH!
+    JOB
+1:  mov     x0, x25
+    lsr     x9, x26, #2
+    mov     w10, #B4AS_BLOCK
+    madd    x25, x9, x10, x25
+    ldr     x1, [x19, #E_PACK]
+    ldr     x9, [x19, #E_WIDTH]
+    add     x2, x1, x9
+    add     x6, x1, x9, lsl #2              // E_PACK + 4*E_WIDTH = precomputed act_sum
+    mov     x3, x26
+    mov     x4, x27
+    cmp     x28, #32
+    mov     x5, #32
+    csel    x5, x28, x5, lo
+    bl      _k_b4as_dot_32x1_pre
+    add     x27, x27, #128
+    subs    x28, x28, #32
+    b.hi    1b
+    JOB_END
+.p2align 4
+rows_q4_1:                                  // Q4_1 in-place (native NEON sdot + precomputed act_sum!)
     JOB
 1:  mov     w9, #20
     mul     x1, x26, x9
@@ -547,9 +775,10 @@ rows_q4_1:                                  // Q4_1 in-place (native NEON sdot +
     ldr     x2, [x19, #E_PACK]
     ldr     x9, [x19, #E_WIDTH]
     add     x3, x2, x9
+    add     x6, x2, x9, lsl #2              // E_PACK + 4*E_WIDTH = precomputed act_sum
     mov     x4, x26
     mov     x5, x27
-    bl      _k_q4_1_dot_4x1_q8
+    bl      _k_q4_1_dot_4x1_q8_pre
     add     x27, x27, #16
     subs    x28, x28, #4
     b.hi    1b
@@ -571,16 +800,37 @@ rows_q4_1:                                  // Q4_1 in-place (native NEON sdot +
     bl      \fn
     JOB_END
 .endm
-ROWS_N rows_q5_k, 176, _k_q5_k_dot_rows_q8
-ROWS_N rows_q4_k, 144, _k_q4_k_dot_rows_q8
-ROWS_N rows_q6_k, 210, _k_q6_k_dot_rows_q8
-ROWS_N rows_q2_k,  84, _k_q2_k_dot_rows_q8
-ROWS_N rows_q3_k, 110, _k_q3_k_dot_rows_q8
-ROWS_N rows_q5_0,  22, _k_q5_0_dot_rows_q8
-ROWS_N rows_q5_1,  24, _k_q5_1_dot_rows_q8
+// Formats with precomputed act_sum (E_PACK + 4*E_WIDTH) or sum16 (E_PACK + 5*E_WIDTH) from _stage_quant_single
+.macro ROWS_N_PRE name, blk_bytes, fn, width_mult
+.p2align 4
+\name:
+    JOB
+    mov     w9, #\blk_bytes
+    mul     x1, x26, x9
+    mov     x0, x25
+    ldr     x2, [x19, #E_PACK]
+    ldr     x9, [x19, #E_WIDTH]
+    add     x3, x2, x9
+    mov     x4, x26
+    mov     x5, x27
+    mov     x6, x28
+    mov     w10, #\width_mult
+    madd    x7, x9, x10, x2                 // precomputed act_sum (4) or sum16 (5)
+    bl      \fn
+    JOB_END
+.endm
+ROWS_N_PRE rows_q5_k, 176, _k_q5_k_dot_rows_q8_pre, 4
+ROWS_N_PRE rows_q4_k, 144, _k_q4_k_dot_rows_q8_pre, 4
+ROWS_N_PRE rows_q6_k, 210, _k_q6_k_dot_rows_q8_pre, 5
+ROWS_N_PRE rows_q2_k,  84, _k_q2_k_dot_rows_q8_pre, 5
+ROWS_N_PRE rows_q3_k, 110, _k_q3_k_dot_rows_q8_pre, 5
+ROWS_N_PRE rows_q5_0,  22, _k_q5_0_dot_rows_q8_pre, 4
+ROWS_N_PRE rows_q5_1,  24, _k_q5_1_dot_rows_q8_pre, 4
 ROWS_N rows_iq2_xxs, 66, _k_iq2_xxs_dot_rows_q8
 ROWS_N rows_iq2_xs, 74, _k_iq2_xs_dot_rows_q8
 ROWS_N rows_iq2_s, 82, _k_iq2_s_dot_rows_q8
+ROWS_N rows_iq3_xxs, 98, _k_iq3_xxs_dot_rows_q8
+ROWS_N rows_iq3_s, 110, _k_iq3_s_dot_rows_q8
 // Formats whose kernel takes 4 rows in place, x26 = blocks per row
 .macro ROWS_4 name, blk_bytes, fn
 .p2align 4
@@ -603,8 +853,6 @@ ROWS_N rows_iq2_s, 82, _k_iq2_s_dot_rows_q8
 .endm
 ROWS_4 rows_iq4_nl,   18, _k_iq4_nl_dot_4x1_q8
 ROWS_4 rows_iq4_xs,  136, _k_iq4_xs_dot_4x1_q8
-ROWS_4 rows_iq3_xxs,  98, _k_iq3_xxs_dot_4x1_q8
-ROWS_4 rows_iq3_s,   110, _k_iq3_s_dot_4x1_q8
 ROWS_4 rows_mxfp4,    17, _k_mxfp4_dot_4x1_q8
 .p2align 4
 rows_r4:                                    // Q8_0, 4 rows interleaved
@@ -839,13 +1087,28 @@ _bare_thread:
 // Do helpers take part in this pass? x0 engine, x2 = tokens -> x21 = 1 or 0. Changes x9-x11. Only for single tokens: a
 // prompt waits for arithmetic, not for memory. And only where they help: on an M3 they add their own way to memory, on
 // an M1 the performance cores already use all there is. Two passes in 64 go the other way, to compare.
+// A few tokens (E_FEW) are like one. x20 = 1: this pass is one of those that are compared.
 .p2align 4
 ask_helpers:
+    mov     x20, #0
+    mov     x21, #0
     ldr     x9, [x0, #E_HELPERS]
+    cbz     x9, 2f
     cmp     x2, #1
-    ccmp    x9, #0, #4, eq
-    cset    x21, ne
+    b.eq    3f
+    ldr     x9, [x0, #E_FEW]
+    cmp     x2, #FEW_TOKENS
+    ccmp    x9, #0, #4, ls
     b.eq    2f
+3:  ldr     x9, [x0, #E_BRIEF]
+    cbz     x9, 4f
+    add     x11, x0, #E_TIMES
+    ldp     x10, x11, [x11]
+    cmp     x10, #0
+    ccmp    x11, x10, #0, ne                // without a comparison yet: with helpers
+    cset    x21, lo
+    ret
+4:  mov     x20, #1
     ldr     x9, [x0, #E_TURNS]
     add     x10, x9, #1
     str     x10, [x0, #E_TURNS]
@@ -853,7 +1116,7 @@ ask_helpers:
     b.hs    0f
     mov     x21, #1
     ret
-0:  cmp     x9, #6                          // next 4 timed passes: 2 without, 2 with helpers
+0:  cmp     x9, #HELPER_TRIALS              // next 8 timed passes: 4 without, 4 with helpers
     b.hs    1f
     and     x21, x9, #1
     ret
@@ -878,8 +1141,11 @@ _bare_forward:
     str     x2, [sp, #48]
     mov     x19, x0
     bl      ask_helpers
+    str     x20, [sp, #56]
     isb
     mrs     x22, cntvct_el0
+    ldr     x9, [x0, #E_WAITED]
+    sub     x22, x22, x9
     ldr     x12, [x0, #E_GEN]
     lsl     x13, x12, #32
     ldr     x9, [x0, #E_COUNTERS]
@@ -911,7 +1177,7 @@ _bare_forward:
     mov     x1, #0
     ldr     x9, [x19, #E_PASS]
     blr     x9
-    ldr     x9, [sp, #48]
+    ldr     x9, [sp, #56]
     ldr     x10, [x19, #E_TURNS]
     cmp     x9, #1
     ccmp    x10, #2, #0, eq                 // the first two passes also bring the weights into memory
@@ -919,6 +1185,8 @@ _bare_forward:
     isb
     mrs     x9, cntvct_el0
     sub     x9, x9, x22
+    ldr     x10, [x19, #E_WAITED]           // the disk says nothing about the helpers
+    sub     x9, x9, x10
     add     x10, x19, #E_TIMES
     ldr     x11, [x10, x21, lsl #3]
     cbz     x11, 6f
@@ -982,13 +1250,8 @@ _stage_quant:
 45: cbnz    x9, 5f                          // legacy AMX active with n==1 -> single-token NEON
     ldr     x9, [x19, #E_AMX_FP]            // universal zero-copy AMX FP engine
     cbz     x9, 5f
-    cmp     x23, #AMX_FP_MIN                // n >= 8: AMX handles all GGUF types (skip INT8 pack unless .bare!)
-    b.lo    455f
-    ldr     x10, [x19, #E_ARCH]
-    cbz     x10, 46f
-    ldr     w10, [x10, #460]                // M_IS_BARE: .bare tiles use NEON smmla (E_PACK) + AMX for any GGUF tail
-    cbz     w10, 46f
-    b       458f
+    cmp     x23, #AMX_FP_MIN                // n >= 8: AMX handles ALL GGUF and .bare types (no E_PACK double-pack!)
+    b.hs    46f
 455:cmp     x23, #AMX_FP_MIN_ANY            // 4 <= n < 8: if model has non-Q8/Q4 (M_XACT != NULL), also pack FP16 for AMX!
     b.lo    5f
     ldr     x10, [x19, #E_ARCH]
@@ -1018,15 +1281,53 @@ _stage_quant:
     b       _k_amx_fp_quant
 5:  cmp     x23, #1
     b.ne    1f
+    adr     x4, 51f
+    b       quant_and_rotate
+51: // n == 1 layer quant: skip 15-bit lo halves when M_NO_LO != 0 (Q4/K-quant/B4/BP4/VQ2/VQ3!)
+    ldr     x9, [x19, #E_ARCH]
+    cbz     x9, 52f
+    ldr     w9, [x9, #M_NO_LO]
+    cbz     w9, 52f
+    mov     x0, x1                          // src
+    mov     x1, x2                          // nb
+    ldr     x2, [x19, #E_PACK]              // hi
+    ldr     x9, [x19, #E_WIDTH]
+    add     x3, x2, x9                      // scales
+    add     x4, x2, x9, lsl #2              // act_sum (4 * E_WIDTH)
+    add     x5, x4, x9                      // sum16   (5 * E_WIDTH)
+    b       _k_quant_q8_sums
 .globl _stage_quant_single
-_stage_quant_single:                        // high halves, then WIDTH bytes further each: scales, screen, low halves
-    mov     x0, x1
+_stage_quant_single:                        // hi (+0), scales (+W), screen (+2W), lo (+3W), act_sum (+4W), sum16 (+5W), rotated (+6W), its scales (+7W)
+    adr     x4, 52f
+quant_and_rotate:                           // x4(x1 floats, x2 blocks of 32), and the second form when the model needs it
+    ADDR    x9, _bare_rotated
+    ldr     w9, [x9]
+    cbnz    w9, 53f
+    br      x4
+53: stp     x29, x30, [sp, #-32]!
+    mov     x29, sp
+    stp     x1, x2, [sp, #16]
+    blr     x4
+    ldp     x0, x1, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    mov     x10, #0                         // the first float
+54: ldr     x2, [x19, #E_PACK]              // x0 floats, x1 blocks, from x10 on
+    ldr     x9, [x19, #E_WIDTH]
+    add     x2, x2, x9, lsl #2
+    add     x2, x2, x9, lsl #1
+    add     x3, x2, x9
+    add     x2, x2, x10
+    add     x3, x3, x10, lsr #3
+    b       _k_quant_rotated
+52: mov     x0, x1
     mov     x1, x2
     ldr     x2, [x19, #E_PACK]
     ldr     x9, [x19, #E_WIDTH]
-    add     x3, x2, x9
-    add     x4, x3, x9, lsl #1
-    b       _k_quant_wide
+    add     x3, x2, x9                      // scales
+    add     x4, x3, x9, lsl #1              // lo      (3 * E_WIDTH)
+    add     x5, x2, x9, lsl #2              // act_sum (4 * E_WIDTH)
+    add     x6, x5, x9                      // sum16   (5 * E_WIDTH)
+    b       _k_quant_wide_sums
 1:  stp     x29, x30, [sp, #-48]!
     mov     x29, sp
     stp     x25, x26, [sp, #16]
@@ -1049,7 +1350,19 @@ _stage_quant_single:                        // high halves, then WIDTH bytes fur
     mov     x0, x27
     mov     x1, x26
     bl      _k_quant_pack
-    add     x25, x25, #1                    // the last token also zeroes the unused columns
+    ADDR    x9, _bare_rotated
+    ldr     w9, [x9]
+    cbz     w9, 4f
+    mov     w9, #(MAX_BATCH / 8 * PACK_BLOCK)
+    mov     w10, #ROTATED_BLOCK
+    madd    x9, x25, x10, x9                // bytes for each block before those of this token
+    ldr     x2, [x19, #E_PACK]
+    madd    x2, x9, x26, x2
+    add     x3, x2, x26, lsl #5
+    mov     x0, x27
+    mov     x1, x26
+    bl      _k_quant_rotated
+4:  add     x25, x25, #1                    // the last token also zeroes the unused columns
     cmp     x25, x23
     b.lo    3f
     ldr     x27, [x19, #E_ZEROS]
@@ -1059,6 +1372,61 @@ _stage_quant_single:                        // high halves, then WIDTH bytes fur
     ldr     x27, [sp, #32]
     ldp     x29, x30, [sp], #48
     ret
+
+// Parallel n == 1 slice quantizer for chunked elementwise stages (x0=src, x1=off_floats [mult of 1024], x2=nb_chunk).
+// Zero false sharing across P-cores (all 6 destination buffers are >= 128B aligned!).
+.globl _stage_quant_chunk
+.p2align 4
+_stage_quant_chunk:
+    ADDR    x9, _bare_rotated
+    ldr     w9, [x9]
+    cbz     w9, 3f
+    stp     x29, x30, [sp, #-48]!
+    mov     x29, sp
+    stp     x0, x1, [sp, #16]
+    str     x2, [sp, #32]
+    bl      3f
+    ldp     x0, x10, [sp, #16]
+    ldr     x1, [sp, #32]
+    ldp     x29, x30, [sp], #48
+    b       54b
+3:  ldr     x9, [x19, #E_ARCH]
+    cbz     x9, 1f
+    ldr     x10, [x9, #M_XACT]
+    cbz     x10, 1f
+    add     x10, x10, x1, lsl #2
+    mov     x11, x0
+    mov     x12, x2
+0:  ldp     q0, q1, [x11], #32
+    ldp     q2, q3, [x11], #32
+    stp     q0, q1, [x10], #32
+    stp     q2, q3, [x10], #32
+    ldp     q0, q1, [x11], #32
+    ldp     q2, q3, [x11], #32
+    stp     q0, q1, [x10], #32
+    stp     q2, q3, [x10], #32
+    subs    x12, x12, #1
+    b.ne    0b
+1:  mov     x10, x1                         // off_floats
+    mov     x1, x2                          // nb_chunk
+    ldr     x2, [x19, #E_PACK]
+    ldr     x11, [x19, #E_WIDTH]
+    add     x3, x2, x11                     // scales base
+    add     x4, x3, x11, lsl #1             // lo base (3W)
+    add     x5, x2, x11, lsl #2             // act_sum base (4W)
+    add     x6, x5, x11                     // sum16 base (5W)
+    add     x2, x2, x10                     // hi + off
+    add     x3, x3, x10, lsr #3             // scales + (off/32)*4
+    add     x4, x4, x10                     // lo + off
+    add     x5, x5, x10, lsr #3             // act_sum + (off/32)*4
+    add     x6, x6, x10, lsr #2             // sum16 + (off/16)*4
+    cbz     x9, 2f
+    ldr     w12, [x9, #M_NO_LO]
+    cbz     w12, 2f
+    mov     x4, x5
+    mov     x5, x6
+    b       _k_quant_q8_sums
+2:  b       _k_quant_wide_sums
 
 // Stage: residual x += y when x0 != 0, then quantize norm(x) with weights x1. Ends with a barrier.
 .p2align 4
@@ -1529,9 +1897,92 @@ STAGE_MATMUL_BARE _stage_matmul_b4m, 18, rows_b4m, _k_b4m_mm_32x8
 STAGE_MATMUL_BARE _stage_matmul_b5,  24, rows_b5,  _k_b5_mm_32x8
 STAGE_MATMUL_BARE _stage_matmul_b6,  26, rows_b6,  _k_b6_mm_32x8
 STAGE_MATMUL_BARE _stage_matmul_b16, 64, rows_b16, _k_b16_mm_32x8
+STAGE_MATMUL_BARE _stage_matmul_b12, 50, rows_b12, _k_b12_mm_32x8
 STAGE_MATMUL_BARE _stage_matmul_bp4, 18, rows_bp4, _k_bp4_mm_32x8
 STAGE_MATMUL_BARE _stage_matmul_vq2, 10, rows_vq2, _k_vq2_mm_32x8
 STAGE_MATMUL_BARE _stage_matmul_vq3, 14, rows_vq3, _k_vq3_mm_32x8
+
+// Stage: .bare v3 32x128 superblock tiles (B4S, B4AS, VQ2S, VQ3S): row_bytes_128 = 66, 68, 34, 50
+.macro STAGE_MATMUL_BARE_128 name, row_bytes_128, rows_fn, mm_fn, rotated=0
+.p2align 4
+.globl \name
+\name:
+    PROLOGUE
+    sub     sp, sp, #96
+    str     x4, [sp]
+    mov     x20, x0                         // w base
+    lsr     x21, x1, #5                     // nb32 = cols / 32
+    lsr     x9, x1, #7                      // nb128 = cols / 128
+    mov     w10, #\row_bytes_128
+    mul     x23, x9, x10                    // exact avg bytes per row (32 * x23 == nb128 * BLOCK)
+    mov     x24, x2                         // rows
+    mov     x25, x3                         // dst
+    cmp     x5, #1
+    b.ls    10f
+    IS_HELPER
+    b.hs    9f
+    add     x5, x5, #7
+    lsr     x5, x5, #3
+    str     x5, [sp, #8]
+5:  NEXT_JOB x26
+    lsl     x26, x26, #5
+    cmp     x26, x24
+    b.hs    9f
+    sub     x9, x24, x26
+    cmp     x9, #32
+    mov     x10, #32
+    csel    x9, x9, x10, lo
+    str     x9, [sp, #16]
+    mov     x28, #0
+6:  madd    x0, x26, x23, x20
+    ldr     x1, [x19, #E_PACK]
+.if \rotated
+    mov     w9, #(MAX_BATCH / 8 * PACK_BLOCK)
+    mov     w10, #(8 * ROTATED_BLOCK)
+    madd    x9, x28, x10, x9
+    madd    x1, x9, x21, x1
+.else
+    mov     w9, #PACK_BLOCK
+    mul     x9, x9, x21
+    madd    x1, x9, x28, x1
+.endif
+    mov     x2, x21
+    ldr     x4, [sp]
+    lsl     x4, x4, #2
+    lsl     x9, x28, #3
+    madd    x3, x9, x4, x25
+    add     x3, x3, x26, lsl #2
+    ldr     x5, [sp, #16]
+    bl      \mm_fn
+    add     x28, x28, #1
+    ldr     x9, [sp, #8]
+    cmp     x28, x9
+    b.lo    6b
+    b       5b
+10: adr     x0, \rows_fn
+    mov     x1, x20
+    mov     x4, x2
+    mov     x2, x21
+    mov     x5, x23
+    mov     x6, #32
+    mov     x7, #0
+    mov     x8, #64
+    ldr     x24, [sp, #(96 + 56)]
+    bl      share_rows
+9:  add     sp, sp, #96
+    ldp     x19, x20, [sp, #16]
+    ldr     x21, [sp, #32]
+    ldp     x23, x24, [sp, #48]
+    ldp     x25, x26, [sp, #64]
+    ldp     x27, x28, [sp, #80]
+    ldp     x29, x30, [sp], #96
+    END_STAGE
+    ret
+.endm
+STAGE_MATMUL_BARE_128 _stage_matmul_b4s,  66, rows_b4s,  _k_b4s_mm_32x8
+STAGE_MATMUL_BARE_128 _stage_matmul_b4as, 68, rows_b4as, _k_b4as_mm_32x8
+STAGE_MATMUL_BARE_128 _stage_matmul_vq2s, 34, rows_vq2s, _k_vq2s_mm_32x8, 1
+STAGE_MATMUL_BARE_128 _stage_matmul_vq3s, 50, rows_vq3s, _k_vq3s_mm_32x8, 1
 
 // Single-token (n==1) native sdot + P+E core share_rows for the formats without a product of several tokens
 .macro STAGE_MATMUL_DOT1 name, shift, blk_bytes, rows_fn

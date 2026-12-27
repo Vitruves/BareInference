@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Maps a model file. A GGUF model in several files (NAME-00001-of-00004.gguf, ...) becomes one: its files are mapped one after
 // the other, behind a directory with the tensors of all of them. The readers see a single file, and no weight is copied.
 #include "gfile.h"

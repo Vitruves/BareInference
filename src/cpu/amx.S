@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Q8_0 matrix products on Apple's matrix unit (AMX), programmed directly. The assembler does not know
 // these instructions, so they are written as numbers. Apple documents none of this: M3
 // only (8 x 16 bit products). Encodings: https://github.com/corsix/amx

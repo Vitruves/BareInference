@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // N-gram memory: the last tokens are hashed to rows of a big table in the file, which are added to the streams of
 // hyper-connections (Qwen4 per-layer embeddings; the engram of DeepSeek 4.1 and Hunyuan 4). engram.c
 #pragma once

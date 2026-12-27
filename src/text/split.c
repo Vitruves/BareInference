@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Cutting text into words before the merges of BPE, for the vocabularies that do not cut it as Qwen2 and Qwen3.5 do (these two
 // have a loop of their own in tokenizer.S). Each one names its rule in tokenizer.ggml.pre; the rules are the regular expressions
 // of the original tokenizer.json files, applied one after the other: matches and what lies between them become the pieces

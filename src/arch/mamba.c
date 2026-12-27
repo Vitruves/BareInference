@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Selective state spaces. Mamba-2: a state per channel and place, s = g s + x dt B', y = s C, with one decay g per head.
 // Mamba-1: a decay per channel and place, exp(dt A). PLaMo-2 computes B, C and dt like Mamba-1 and scans like Mamba-2.
 #include "recur.h"
@@ -32,10 +36,7 @@ static void m2_places_job(actx *c, int64_t j, void *p) {                // B and
     const m2_arg *g = p;
     const mamba2 *m = g->m;
     if (j < 2 * m->groups) { tconv_run(&m->conv, m->inner + j * m->state, m->state, g->in + 2 * m->inner + j * m->state, g->b->is, c->n, 1); return; }
-    for (int64_t t = 0; t < c->n; t++) for (int64_t h = 0; h < m->heads; h++) {
-        float dt = softplusf(g->in[t * g->b->is + m->inner + m->conv.ch + h] + m->dt_b[h]), *o = g->b->aux + t * g->b->as + 2 * h;
-        o[0] = expf(dt * m->a[h]); o[1] = dt;
-    }
+    for (int64_t t = 0; t < c->n; t++) k_steps(g->b->aux + t * g->b->as, g->in + t * g->b->is + m->inner + m->conv.ch, m->dt_b, m->a, (size_t)m->heads);
 }
 static void m2_head_job(actx *c, int64_t h, void *p) {
     const m2_arg *g = p;
@@ -46,10 +47,7 @@ static void m2_head_job(actx *c, int64_t h, void *p) {
     const float *f = g->b->aux + 2 * h;
     k_scan(&(scan){.s = m->s + h * hd * m->state, .y = y, .rows = hd, .cols = m->state, .x = x, .B = B, .C = B + m->groups * m->state, .decay = f, .dt = f + 1,
                    .xs = is, .bs = is, .ds = g->b->as, .ys = ms}, c->n);
-    for (int64_t t = 0; t < c->n; t++) for (int64_t i = 0; i < hd; i += 4) {
-        float32x4_t v = vfmaq_n_f32(vld1q_f32(y + t * ms + i), vld1q_f32(x + t * is + i), m->d[h]);
-        vst1q_f32(y + t * ms + i, vmulq_f32(v, v_silu(vld1q_f32(z + t * is + i))));
-    }
+    k_add_silu(y, x, z, hd, c->n, ms * 4, is * 4, m->d[h]);
 }
 static void m2_norm_job(actx *c, int64_t t, void *p) {
     (void)c;
@@ -61,6 +59,7 @@ static void m2_norm_job(actx *c, int64_t t, void *p) {
 }
 void mamba2_out(actx *c, const mamba2 *m, const rbuf *b, int64_t at, float *y) {
     m2_arg a = {m, b, b->in + at};
+    a_ahead(c, &m->out);
     a_for(c, 2 * m->groups + 1, m2_places_job, &a);
     a_for(c, m->heads, m2_head_job, &a);
     a_prep_after(c, m2_norm_job, &a, b->mid, b->ms, m->inner);
@@ -130,23 +129,11 @@ static void m1_split_job(actx *c, int64_t t, void *p) {
 static void m1_scan_job(actx *c, int64_t j, void *p) {                  // 8 channels go through all tokens; s and a [inner / 8][st][8]
     const m1_arg *g = p;
     const mamba1 *m = g->m;
+    const rbuf *b = g->b;
     int64_t c0 = j * BLOCK, c1 = c0 + BLOCK < m->inner ? c0 + BLOCK : m->inner, st = m->state;
-    for (int64_t i = c0; i < c1; i += 8) for (int64_t t = 0; t < c->n; t++) {
-        const float *f = g->b->aux + t * g->b->as, *B = f + g->B, *C = f + g->C, *z = g->b->in + t * g->b->is + m->inner + i, *A = m->a + i * st;
-        float *x = g->b->mid + t * g->b->ms + i, *s = m->s + i * st;
-        float32x4_t dt[2], u[2], y[2];
-        for (int w = 0; w < 2; w++) {
-            float32x4_t v = vld1q_f32(x + 4 * w);
-            dt[w] = v_softplus(vaddq_f32(vld1q_f32(f + g->ends + i + 4 * w), vld1q_f32(m->dt_b + i + 4 * w)));
-            u[w] = vmulq_f32(v, dt[w]); y[w] = vmulq_f32(v, vld1q_f32(m->d + i + 4 * w));
-        }
-        for (int64_t k = 0; k < st; k++) for (int w = 0; w < 2; w++) {
-            float *r = s + 8 * k + 4 * w;
-            float32x4_t v = vfmaq_n_f32(vmulq_f32(vld1q_f32(r), v_exp(vmulq_f32(vld1q_f32(A + 8 * k + 4 * w), dt[w]))), u[w], B[k]);
-            vst1q_f32(r, v); y[w] = vfmaq_n_f32(y[w], v, C[k]);
-        }
-        for (int w = 0; w < 2; w++) vst1q_f32(x + 4 * w, vmulq_f32(y[w], v_silu(vld1q_f32(z + 4 * w))));
-    }
+    for (int64_t i = c0; i < c1; i += 8)
+        k_mamba1(&(m1_run){.s = m->s + i * st, .a = m->a + i * st, .ends = b->aux + g->ends + i, .dt_b = m->dt_b + i, .d = m->d + i, .x = b->mid + i,
+                           .z = b->in + m->inner + i, .B = b->aux + g->B, .C = b->aux + g->C, .as = b->as * 4, .xs = b->ms * 4, .zs = b->is * 4, .st = st, .n = c->n});
 }
 static void plamo_job(actx *c, int64_t h, void *p) {
     const m1_arg *g = p;

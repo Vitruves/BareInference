@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Exact Self-Speculative Decoding (--spec) using Hybrid OLR-W2 v2 + Non-Temporal W4:
 //   - Self-draft:
 //       * Smooth RMSNorm-input projections (Q, K, V, gate, up on middle layers):
@@ -1345,20 +1349,33 @@ static void spec_draft_forward_and_logits(spec_ctx *sc, int32_t tok, int64_t pos
     pool_run(sc, POOL_DRAFT);
 }
 
-static void spec_verify_logits(spec_ctx *sc, const float *x, int64_t tok_idx) {
+// Zero-copy verify logits + distribution build: operates directly in-place on GPU unified-memory screen buffer
+// GX_SCR_CPU[tok_idx] (eliminates 1 MB memcpy per verified token on Qwen3.5/Gemma 4!), then restores e->logits.
+static void build_dist(engine *e, const sampling *how, const int32_t *seen, int64_t n_seen,
+                       const int32_t *hist, int64_t n_hist, uint32_t *pen_mark, uint32_t pen_stamp,
+                       int use_pen, token_dist *out);
+
+static void spec_verify_dist(spec_ctx *sc, const float *x, int64_t tok_idx,
+                             const sampling *how, const int32_t *seen, int64_t n_seen,
+                             const int32_t *hist, int64_t n_hist, uint32_t *pen_mark, uint32_t pen_stamp,
+                             int use_pen, token_dist *out) {
     engine *e = sc->e;
     model  *m = sc->m;
     if (sc->use_gpu) {
-        const float *scr = model_gpu_screen_scores(tok_idx);
+        float *scr = (float *)model_gpu_screen_scores(tok_idx);
         if (scr) {
-            memcpy(e->logits, scr, (size_t)e->n_vocab * sizeof(float));
+            float *saved = e->logits;
+            e->logits = scr;
             bare_finish(e, x, WANT_TOP);
             if (m->cap > 0.0f) k_softcap(e->logits, (size_t)e->n_vocab, m->cap);
+            build_dist(e, how, seen, n_seen, hist, n_hist, pen_mark, pen_stamp, use_pen, out);
+            e->logits = saved;
             return;
         }
     }
     sc->logits_x = x;
     pool_run(sc, POOL_LOGITS);
+    build_dist(e, how, seen, n_seen, hist, n_hist, pen_mark, pen_stamp, use_pen, out);
 }
 
 // ---- Exact SWA KV ring-buffer backup / restore
@@ -2724,11 +2741,10 @@ int spec_step(spec_ctx *sc, int32_t cur_tok, int64_t pos, int max_emit,
     if (D == 0) {
         double tv0 = now_s();
         const float *vx = target_verify_forward(sc, &cur_tok, 1, pos, WANT_HIDDEN);
-        spec_verify_logits(sc, vx, 0);
-        sc->t_verify_s += now_s() - tv0;
         token_dist p;
         (*pen_stamp)++;
-        build_dist(e, how, seen, *n_seen, hist, *n_hist, pen_mark, *pen_stamp, use_pen, &p);
+        spec_verify_dist(sc, vx, 0, how, seen, *n_seen, hist, *n_hist, pen_mark, *pen_stamp, use_pen, &p);
+        sc->t_verify_s += now_s() - tv0;
         int32_t id = sample_dist(&p, rng_fn());
         if (stop[id]) { *hit_stop = 1; return 0; }
         if (!used[id]) { used[id] = 1; seen[(*n_seen)++] = id; }
@@ -2845,10 +2861,10 @@ int spec_step(spec_ctx *sc, int32_t cur_tok, int64_t pos, int max_emit,
     int accepted = 0, emitted = 0, all_accepted = 1;
 
     for (int i = 0; i < d_actual; i++) {
-        spec_verify_logits(sc, vx + (size_t)i * (size_t)e->n_embd, i);
         token_dist p;
         (*pen_stamp)++;
-        build_dist(e, how, seen, *n_seen, hist, *n_hist, pen_mark, *pen_stamp, use_pen, &p);
+        spec_verify_dist(sc, vx + (size_t)i * (size_t)e->n_embd, i,
+                         how, seen, *n_seen, hist, *n_hist, pen_mark, *pen_stamp, use_pen, &p);
 
         int32_t dtok = vtok[i + 1];
         int accept = 0;
@@ -2880,10 +2896,10 @@ int spec_step(spec_ctx *sc, int32_t cur_tok, int64_t pos, int max_emit,
     }
 
     if (all_accepted && !*hit_stop && emitted < max_emit) {
-        spec_verify_logits(sc, vx + (size_t)d_actual * (size_t)e->n_embd, d_actual);
         token_dist p;
         (*pen_stamp)++;
-        build_dist(e, how, seen, *n_seen, hist, *n_hist, pen_mark, *pen_stamp, use_pen, &p);
+        spec_verify_dist(sc, vx + (size_t)d_actual * (size_t)e->n_embd, d_actual,
+                         how, seen, *n_seen, hist, *n_hist, pen_mark, *pen_stamp, use_pen, &p);
         int32_t bonus = sample_dist(&p, rng_fn());
         if (stop[bonus]) {
             *hit_stop = 1;

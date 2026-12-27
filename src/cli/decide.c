@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Decision models ("System One"): a trunk of a language model that reads a state, a question and its options, and answers with
 // one probability per option instead of text. No token is generated and the vocabulary is never scored: the answer is in the
 // hidden state of the last token, multiplied with the 2 to 255 rows of the output matrix that belong to the option labels, or
@@ -673,7 +677,7 @@ done:
 
 // ---- bare decide
 
-static char *read_all(const char *path, size_t *len) {
+char *cli_read_all(const char *path, size_t *len) {
     FILE *f = strcmp(path, "-") ? fopen(path, "rb") : stdin;
     if (!f) bare_die("cannot open %s: %s", path, strerror(errno));
     jbuf b; jb_init(&b, 4096);
@@ -693,7 +697,7 @@ int cmd_decide(int n_args, char **arg) {
     jbuf b; jb_init(&b, 1024);
     if (is_file) {
         size_t n;
-        char *text = read_all(arg[1], &n);
+        char *text = cli_read_all(arg[1], &n);
         jb_put(&b, text, n);
         free(text);
     } else {

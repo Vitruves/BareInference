@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // DeepSeek and the models built like it: latent attention, then a feed-forward network or experts.
 #include "mla.h"
 #include "moe.h"
@@ -86,11 +90,12 @@ static void load(arch *a) {
     }
     if (large) a->m->cap = a_float(a, "final_logit_softcapping", 0);
     if (first) { d->q = a_batch(a, a->n_head * a->head); d->k = a_batch(a, a->n_kv * a->head); d->v = a_batch(a, a->n_kv * a->head); }
-    d->h = a_batch(a, w); d->y = a_batch(a, w);
+    d->h = a_wide(a, w); d->y = a_wide(a, w);
     d->g = a_batch(a, a->n_ff); d->u = a_batch(a, a->n_ff);
 }
 
 static void add_job(actx *c, int64_t t, void *p) { k_add(c->a->x + t * c->a->n_embd, (float *)p + t * c->a->n_embd, (size_t)c->a->n_embd); }
+static void add_at_job(actx *c, int64_t t, void *p) { t += *(const int64_t *)p; add_job(c, t, ((deep *)c->a->priv)->y); }
 static void glu_job(actx *c, int64_t t, void *p) {
     deep *d = p;
     int64_t s = A_STRIDE(c->a->n_ff);
@@ -100,39 +105,52 @@ typedef struct { float *x; int64_t s; const float *b; int64_t n; } bias_arg;
 static void bias_job(actx *c, int64_t t, void *p) { (void)c; const bias_arg *g = p; k_axpy(g->x + t * g->s, g->b, (size_t)g->n, 1.0f); }
 static void bias(actx *c, float *x, int64_t s, const float *b, int64_t n) { if (b) a_for(c, c->n, bias_job, &(bias_arg){x, s, b, n}); }
 
-static void attend_plain(actx *c, const deep *d, const plain *l) {
+static void attend_plain(actx *c, const deep *d, const plain *l, const float *x, float *y) {
     arch *a = c->a;
     int64_t w = a->n_embd, qd = a->n_head * a->head, kd = a->n_kv * a->head, qs = A_STRIDE(qd), ks = A_STRIDE(kd);
-    a_prep(c, d->h, w, w);
+    a_prep(c, x, w, w);
     a_mulp(c, &l->q, d->q, qs); a_mulp(c, &l->k, d->k, ks); a_mulp(c, &l->v, d->v, ks);
     a_barrier(c);
     bias(c, d->q, qs, l->qb, qd); bias(c, d->k, ks, l->kb, kd); bias(c, d->v, ks, l->vb, kd);
     a_attend(c, &(aattn){.kv = &l->kv, .n_head = a->n_head, .q = d->q, .qs = qs, .k = d->k, .v = d->v, .ks = ks, .vs = ks,
                          .rope = d->rope, .rot = a->rot, .interleaved = 1, .out = d->q, .os = qs});
-    a_mul(c, &l->o, d->q, qs, d->y, w);
-    bias(c, d->y, w, l->ob, w);
+    a_mul(c, &l->o, d->q, qs, y, w);
+    bias(c, y, w, l->ob, w);
 }
 
-static void pass(actx *c) {
+static void part(actx *c, int64_t i, int64_t from) {
     arch *a = c->a;
     deep *d = a->priv;
     int64_t w = a->n_embd, fs = A_STRIDE(a->n_ff);
-    for (int64_t i = 0; i < a->n_layer; i++) {
-        layer *l = &d->l[i];
-        a_norm(c, a->x, w, d->h, w, l->attn_norm, w, a->eps);
-        if (l->pl.q.w) attend_plain(c, d, &l->pl); else a_mla(c, &l->at, d->h, d->y);
-        a_for(c, c->n, add_job, d->y);
-        a_norm(c, a->x, w, d->h, w, l->ffn_norm, w, a->eps);
-        if (l->ex.used) a_moe(c, &l->ex, d->h, d->y);
-        else {
-            a_prep(c, d->h, w, w);
-            a_mulp(c, &l->gate, d->g, fs); a_mulp(c, &l->up, d->u, fs);
-            a_barrier(c);
-            a_for(c, c->n, glu_job, d);
-            a_mul(c, &l->down, d->g, fs, d->y, w);
-        }
-        a_for(c, c->n, add_job, d->y);
-    }
+    float *x = a->x + from * w, *h = d->h + from * w, *y = d->y + from * w;
+    if (i) a_for(c, c->n, add_at_job, &from);
+    if (i == a->n_layer) return;
+    layer *l = &d->l[i];
+    a_norm(c, x, w, h, w, l->attn_norm, w, a->eps);
+    if (l->pl.q.w) attend_plain(c, d, &l->pl, h, y); else a_mla(c, &l->at, h, y);
+    a_for(c, c->n, add_at_job, &from);
+    a_norm(c, x, w, h, w, l->ffn_norm, w, a->eps);
+    if (l->ex.used) return;                 // a_long goes on
+    a_prep(c, h, w, w);
+    a_mulp(c, &l->gate, d->g, fs); a_mulp(c, &l->up, d->u, fs);
+    a_barrier(c);
+    a_for(c, c->n, glu_job, d);
+    a_mul(c, &l->down, d->g, fs, y, w);
+}
+static const amoe *moe_of(const arch *a, int64_t i) { const layer *l = &((const deep *)a->priv)->l[i]; return l->ex.used ? &l->ex : NULL; }
+static along long_of(const deep *d) { return (along){part, moe_of, d->h, d->y}; }
+static void pass(actx *c) {
+    along g = long_of(c->a->priv);
+    a_long(c, &g);
     a_output(c);
 }
-const archdef arch_mla = {" deepseek2 deepseek mistral4 deepseek32 glm-dsa mistral-large4 dots3note ", load, pass, NULL};
+static void load_all(arch *a) {
+    a_long_load(a);
+    load(a);
+    const deep *d = a->priv;
+    along g = long_of(d);
+    int cut = 0, sparse = 0;                // what an indexer chose is used by the layers after it, for the tokens of one part
+    for (int64_t i = 0; i < a->n_layer; i++) { cut |= d->l[i].ex.used != 0; sparse |= d->l[i].at.own != NULL; }
+    a_long_open(a, cut && !sparse, &g);
+}
+const archdef arch_mla = {" deepseek2 deepseek mistral4 deepseek32 glm-dsa mistral-large4 dots3note ", load_all, pass, NULL};

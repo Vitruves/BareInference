@@ -1,7 +1,12 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Shared persistent model session (bare conversational & bare server).
 #include "session.h"
 #include "arch.h"
 #include "stream.h"
+#include "experts.h"
 #include "gguf.h"
 #include <mach/mach.h>
 #include <mach/task_info.h>
@@ -60,19 +65,21 @@ static void s_prefill(bare_session *s, const int32_t *tokens, int64_t n, int64_t
 }
 
 static void s_step(bare_session *s, int32_t token, int64_t pos) {
-    if (!s->gpu) { model_forward(&s->e, &token, 1, pos, WANT_TOP); return; }
-    if (model_direct(&s->e)) { s_gpu_forward(s, &token, 1, pos, WANT_DIRECT); return; }
-    int probe = !s->gpu_only && s->e.layers4 && --s->until_probe == 0;
+    if (!s->gpu) { arch_step(&s->e, token, pos); return; }
+    int direct = model_direct(&s->e);
+    int probe = !s->gpu_only && --s->until_probe == 0;
     int side = probe ? !s->metal : s->metal;
     double t0 = cli_now();
-    if (side) s_gpu_forward(s, &token, 1, pos, WANT_TOP);
-    else model_forward(&s->e, &token, 1, pos, WANT_TOP);
+    if (side) s_gpu_forward(s, &token, 1, pos, direct ? WANT_DIRECT : WANT_TOP);
+    else      model_forward(&s->e, &token, 1, pos, direct ? WANT_ALL : WANT_TOP);
     double t = cli_now() - t0;
     if (!probe) { s->cost[side] = s->cost[side] ? 0.8 * s->cost[side] + 0.2 * t : t; return; }
-    double ratio = t / s->cost[s->metal];
+    int first = (s->cost[side] == 0.0);
+    double ratio = s->cost[s->metal] > 0.0 ? t / s->cost[s->metal] : 1.0;
     s->cost[side] = t;
     if (ratio < 1.0) s->metal = side;
-    s->until_probe = ratio < 2.0 ? 32 : ratio < 32.0 ? (int)(16.0 * ratio) : 512;
+    if (first && ratio >= 1.0 && ratio < 1.35) s->until_probe = 4;
+    else s->until_probe = ratio < 1.5 ? 24 : ratio < 32.0 ? (int)(16.0 * ratio) : 512;
 }
 
 static void derive_model_name(const char *path, char *out, size_t cap) {
@@ -83,6 +90,45 @@ static void derive_model_name(const char *path, char *out, size_t cap) {
     if (n > 5 && !strcmp(out + n - 5, ".gguf")) out[n - 5] = 0;
     else if (n > 5 && !strcmp(out + n - 5, ".bare")) out[n - 5] = 0;
     else if (n > 3 && !strcmp(out + n - 3, ".br")) out[n - 3] = 0;
+}
+
+// Dense models use gpu_forward. Extended architectures orchestrate their
+// own Metal expert/screen commands inside model_forward, including disk streaming.
+int cli_backend(engine *e) {
+    if (model_cpu) return 0;
+    int dense = model_gpu_init(e);
+    if (dense) {
+        model_gpu_set_hybrid(!model_gpu_only);
+        if (opt.verbose >= 2) model_gpu_stats_enable(1);
+    }
+    // What was asked for is what runs, or bare says why not. A model of src/arch has Metal for its experts and for the screen of
+    // the output: with --gpu that is only an answer when all expert products of a token are there, the screen alone is not the
+    // model. With --gcpu both work on whatever they can share, and the words are the same for every model.
+    int has_gx = !dense && (a_moe_with_gpu || a_moe_gpu_full || gx_open());
+    if (model_gpu_only) {
+        if (!dense && !a_moe_gpu_full)
+            bare_die("--gpu unavailable for %s: Metal has no kernels for its layers (use --cpu or --gcpu)", ((model *)e->arch)->arch_name);
+        if (!dense)
+            bare_warn("Metal runs the decode expert projections, CPU handles other layers and some prompt batches");
+    } else if (dense || has_gx) {
+        if (opt.side == SIDE_MIXED || (!dense && a_moe_decode_gpu))
+            bare_warn("CPU and GPU share computations");
+        else if (!dense && a_moe_with_gpu)
+            bare_warn("GPU handles prompt experts, CPU handles generation experts");
+    } else {
+        const char *lacks = model_gpu_lacks(e);
+        if (opt.side == SIDE_MIXED) bare_die("--gcpu unavailable for %s on this device", ((model *)e->arch)->arch_name);
+        if (lacks) bare_warn("%s run on the CPU", lacks);
+        else bare_warn("Metal is unavailable, running on the CPU");
+    }
+    return dense;
+}
+
+const char *cli_backend_name(int gpu) {
+    if (gpu) return model_gpu_only ? "Metal GPU" : "Metal GPU + AMX";
+    if (!model_cpu && (a_moe_with_gpu || a_moe_gpu_full || gx_open()))
+        return model_gpu_only ? "Metal experts" : "CPU + Metal experts";
+    return "CPU NEON + AMX";
 }
 
 void bare_session_init(bare_session *s, const command *self, const char *path) {
@@ -96,9 +142,7 @@ void bare_session_init(bare_session *s, const command *self, const char *path) {
     int req_bp4 = parse_bp4_mode_s(self, opt.bp4_mode);
     int64_t threads = opt.threads ? opt.threads : cli_cores(0);
 
-    int32_t i8mm = 0; size_t sz = sizeof i8mm;
-    if (sysctlbyname("hw.optional.arm.FEAT_I8MM", &i8mm, &sz, NULL, 0) || !i8mm)
-        bare_fail("this CPU lacks i8mm (Apple M2 or later is required)", 0, 0);
+    if (!cli_cpu_ok()) bare_fail(CPU_NOT_OK, 0, 0);
 
     derive_model_name(path, s->model_name, sizeof s->model_name);
     bare_log(1, "loading %s (ctx %lld, threads %lld, side %s)", path, s->n_ctx, threads, cpu ? "cpu" : s->gpu_only ? "gpu" : "gcpu");
@@ -106,25 +150,19 @@ void bare_session_init(bare_session *s, const command *self, const char *path) {
     double t0 = cli_now();
     cli_load_start(cpu, want_spec);
     model_no_fetch = 0;
-    model_cpu = cpu && !want_spec;
+    model_cpu = cpu;
+    model_gpu_only = opt.side == SIDE_GPU;
     model_background = !cpu && !want_spec;
     model_memory = (int64_t)((double)opt.memory * 1e9);
+    model_mtp = opt.mtp && !want_spec && (self->id & RUN);
     model_load(&s->e, &s->t, path, s->n_ctx, threads, opt.fast);
     cli_load_stage(0.25);
     s->m = (model *)s->e.arch;
 
     pthread_t words;
     int beside = !pthread_create(&words, NULL, init_tok_thread, &s->t);
-    s->gpu = !cpu && model_gpu_init(&s->e);
+    s->gpu = cli_backend(&s->e);
     cli_load_stage(want_spec ? 0.45 : 0.65);
-    if (s->gpu) model_gpu_set_hybrid(!s->gpu_only);
-    if (s->gpu && (opt.stats || opt.verbose >= 2)) model_gpu_stats_enable(1);
-    if (!cpu && !s->gpu) {
-        const char *lacks = model_gpu_lacks(&s->e);
-        if (a_moe_with_gpu) bare_warn("GPU handles prompt experts, CPU runs the rest");
-        else if (lacks) bare_warn("%s run on the CPU", lacks);
-        else bare_warn("Metal is unavailable, running on the CPU");
-    }
     if (!s->gpu) {
         bare_fetch_wait();
         model_screen_wait(&s->e);
@@ -235,8 +273,7 @@ sampling bare_session_default_sampling(const bare_session *s, int think) {
 }
 
 const char *bare_session_backend_name(const bare_session *s) {
-    if (!s->gpu) return "CPU NEON + AMX";
-    return s->gpu_only ? "Metal GPU" : "Metal GPU + AMX";
+    return cli_backend_name(s->gpu);
 }
 
 const char *bare_session_weight_fmt(const bare_session *s) {
@@ -285,6 +322,7 @@ int bare_session_generate(bare_session *s, const int32_t *prompt_tokens, int64_t
         res->cache_hit_tokens = 0;
         res->generated_tokens = 0;
         res->prefill_s = 0.0;
+        res->ttft_s = 0.0;
         res->decode_s = 0.0;
         res->finish_reason = "stop";
         res->gen_tokens_len = 0;
@@ -318,6 +356,7 @@ int bare_session_generate(bare_session *s, const int32_t *prompt_tokens, int64_t
              n_prompt, reuse, n_prompt - reuse, max_tok, how.temp, how.top_p, how.top_k);
 
     double t0 = cli_now();
+    double t_pre0 = t0;
     if (gp->prefill_dots) cli_prefill_start(n_prompt - reuse, s->gpu);
     s_prefill(s, prompt_tokens + reuse, n_prompt - reuse, reuse, gp->prefill_dots);
     if (s->sc) spec_calibrate(s->sc, prompt_tokens, n_prompt);
@@ -396,6 +435,7 @@ int bare_session_generate(bare_session *s, const int32_t *prompt_tokens, int64_t
     } while (0)
 
     t0 = cli_now();
+    double t_first = 0.0;
     if (!s->sc) {
         for (int64_t pos = n_prompt;; pos++) {
             if (gp->should_stop && gp->should_stop(emit_ctx)) { reason = "abort"; break; }
@@ -404,10 +444,15 @@ int bare_session_generate(bare_session *s, const int32_t *prompt_tokens, int64_t
                 bare_penalties(&s->e, &how, s->hist, n_hist, s->pen_mark, s->pen_stamp);
             }
             int32_t id = bare_sample(&s->e, &how, s->seen, n_seen, rng_next(&seed, has_seed));
-            if (s->stop[id]) { reason = "stop"; break; }
+            if (s->stop[id]) {
+                if (t_first == 0.0) t_first = cli_now();
+                reason = "stop";
+                break;
+            }
             if (!s->used[id]) { s->used[id] = 1; s->seen[n_seen++] = id; }
             if (n_hist < s->n_ctx + 16) s->hist[n_hist++] = id;
             EMIT_TOK(id, done_gen);
+            if (made == 0) t_first = cli_now();
             if (++made >= max_tok) { reason = "length"; break; }
             if (pos + 1 >= s->n_ctx) { reason = "length"; break; }
             s_step(s, id, pos);
@@ -426,6 +471,7 @@ int bare_session_generate(bare_session *s, const int32_t *prompt_tokens, int64_t
             if (!s->used[cur]) { s->used[cur] = 1; s->seen[n_seen++] = cur; }
             if (n_hist < s->n_ctx + 16) s->hist[n_hist++] = cur;
             EMIT_TOK(cur, done_gen);
+            t_first = cli_now();
             made++;
             for (int64_t pos = n_prompt; made < max_tok && pos < s->n_ctx; ) {
                 if (gp->should_stop && gp->should_stop(emit_ctx)) { reason = "abort"; break; }
@@ -445,11 +491,14 @@ int bare_session_generate(bare_session *s, const int32_t *prompt_tokens, int64_t
                 cur = batch_out[got - 1];
                 pos += got;
             }
+        } else {
+            t_first = cli_now();
         }
         s->cached_len = 0;
     }
 
 done_gen:
+    if (t_first == 0.0) t_first = cli_now();
     if (strcmp(reason, "abort") != 0) {
         if (plen > 0) PUSH_BYTES(pend, plen, after_flush);
     after_flush:
@@ -460,10 +509,12 @@ done_gen:
     free(pend);
 
     double t_dec = cli_now() - t0;
-    bare_log(3, "generate done: %lld tok, finish=%s, prefill=%.1f ms, decode=%.1f ms, kv_cached=%lld",
-             made, reason, t_pre * 1e3, t_dec * 1e3, s->cached_len);
+    double t_ttft = t_first - t_pre0;
+    bare_log(3, "generate done: %lld tok, finish=%s, ttft=%.1f ms, prefill=%.1f ms, decode=%.1f ms, kv_cached=%lld",
+             made, reason, t_ttft * 1e3, t_pre * 1e3, t_dec * 1e3, s->cached_len);
     if (res) {
         res->generated_tokens = made;
+        res->ttft_s = t_ttft;
         res->decode_s = t_dec;
         res->finish_reason = reason;
     }
@@ -501,6 +552,7 @@ void bare_session_print_stats(const bare_session *s, double wall_s, double cpu_s
     if (gpu_pct < 0.0) gpu_pct = 0.0;
     if (gpu_pct > 100.0) gpu_pct = 100.0;
     const char *D = bare_ansi_dim(stderr), *R = bare_ansi_reset(stderr);
+    arch_guesses(&s->e, D, R);
     if (gpu_alloc > 0) {
         fmt_ram_s(gpu_alloc, s_gpu, sizeof s_gpu);
         fprintf(stderr, "%s[stats  | RAM max %s (priv %s, metal %s) | CPU %.1f%% (%.1f/%dc) | GPU %.1f%%]%s\n",

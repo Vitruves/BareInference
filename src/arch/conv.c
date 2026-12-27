@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Short causal convolutions over tokens, and the convolution layers of LFM2 and LFM3.
 #include "recur.h"
 
@@ -18,31 +22,20 @@ void tconv_load(arch *a, tconv *v, int64_t il, const char *w, const char *b, int
     *v = (tconv){.w = t, .b = b ? a_vec(a, il, b, ch, 0) : NULL, .hist = a_alloc((size_t)((taps - 1) * ch) * 4), .taps = taps, .ch = ch};
 }
 
-// The rows before the token stay in registers when taps and w (vectors of channels) are constants
-static inline __attribute__((always_inline)) void conv_run(const tconv *v, int64_t c0, float *x, int64_t stride, int64_t n, int silu, int64_t taps, int w) {
-    int64_t old = taps - 1, ch = v->ch;
-    float32x4_t f[16][2], r[16][2], b[2];
-    for (int i = 0; i < w; i++) {
-        for (int64_t k = 0; k < taps; k++) f[k][i] = vld1q_f32(v->w + k * ch + c0 + 4 * i);
-        for (int64_t k = 0; k < old; k++) r[k][i] = vld1q_f32(v->hist + k * ch + c0 + 4 * i);
-        b[i] = v->b ? vld1q_f32(v->b + c0 + 4 * i) : vdupq_n_f32(-0.0f);
-    }
-    for (int64_t t = 0; t < n; t++, x += stride) for (int i = 0; i < w; i++) {
-        r[old][i] = vld1q_f32(x + 4 * i);
-        float32x4_t s = vmulq_f32(r[0][i], f[0][i]);
-        for (int64_t k = 1; k < taps; k++) { s = vfmaq_f32(s, r[k][i], f[k][i]); r[k - 1][i] = r[k][i]; }
-        s = vaddq_f32(s, b[i]);
-        vst1q_f32(x + 4 * i, silu ? v_silu(s) : s);
-    }
-    for (int i = 0; i < w; i++) for (int64_t k = 0; k < old; k++) vst1q_f32(v->hist + k * ch + c0 + 4 * i, r[k][i]);
-}
 void tconv_run(const tconv *v, int64_t c0, int64_t d, float *x, int64_t stride, int64_t n, int silu) {
-    for (int64_t i = 0; i < d; i += 8) {
-        if (d - i < 8) conv_run(v, c0 + i, x + i, stride, n, silu, v->taps, 1);
-        else if (v->taps == 4) conv_run(v, c0 + i, x + i, stride, n, silu, 4, 2);
-        else if (v->taps == 3) conv_run(v, c0 + i, x + i, stride, n, silu, 3, 2);
-        else conv_run(v, c0 + i, x + i, stride, n, silu, v->taps, 2);
-    }
+    k_conv(&(conv_run){.w = v->w + c0, .b = v->b ? v->b + c0 : NULL, .hist = v->hist + c0, .x = x, .cs = v->ch * 4, .xs = stride * 4, .n = n, .taps = v->taps, .d = d, .silu = silu});
+}
+
+void tconv_step(const tconv *v, int64_t c0, int64_t d, float *x, int64_t stride, int64_t n, int silu, int take, int leave) {
+    int64_t rows = v->taps - 1;
+    tconv l = *v;
+    if (take) for (int64_t i = 0; i < rows; i++) memcpy(v->hist + i * v->ch + c0, v->late + i * v->ch + c0, (size_t)d * 4);
+    n -= leave;
+    if (n) tconv_run(v, c0, d, x, stride, n, silu);
+    if (!leave) return;
+    for (int64_t i = 0; i < rows; i++) memcpy(v->late + i * v->ch + c0, v->hist + i * v->ch + c0, (size_t)d * 4);
+    l.hist = v->late;
+    tconv_run(&l, c0, d, x + n * stride, stride, 1, silu);
 }
 
 // ---------------------------------------------------------------- LFM2: out(c * conv(b * x)), with b, c, x = in(input)

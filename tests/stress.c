@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Single tokens again and again, with the efficiency cores helping: every bit of the logits must be the same as with the
 // weights in the order of the file, also when more threads than cores make the helpers late.
 #include "model.h"

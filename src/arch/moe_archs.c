@@ -1,6 +1,11 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Transformers with a mixture of experts: a table of what differs, one pass.
 #include "moe.h"
 #include "msa.h"
+#include "stream.h"
 #include <math.h>
 
 enum {
@@ -62,13 +67,13 @@ typedef struct {
 
 // ---------------------------------------------------------------- loading
 
-typedef struct { float base; int64_t rot; int32_t plain; const float *freqs, *tab; } table;
+typedef struct { const arch *a; float base; int64_t rot; int32_t plain; const float *freqs, *tab; } table;
 static const float *rope_for(arch *a, float base, int64_t rot, int plain, const float *freqs) {     // one table for equal layers
-    static table made[8];
+    static table made[16];
     static int n;
     for (int i = 0; i < n; i++)
-        if (made[i].base == base && made[i].rot == rot && made[i].plain == plain && made[i].freqs == freqs) return made[i].tab;
-    if (n == 8 || (rot & 15) || rot < 16) bare_fail("unsupported RoPE over %lld dimensions", rot, 0);
+        if (made[i].a == a && made[i].base == base && made[i].rot == rot && made[i].plain == plain && made[i].freqs == freqs) return made[i].tab;
+    if (n == sizeof made / sizeof *made || (rot & 15) || rot < 16) bare_fail("unsupported RoPE over %lld dimensions", rot, 0);
     rope_scale s = a_rope_scale(a);
     int yarn = s.type == 2 && s.factor > 1.0f;
     if (!strcmp(a->name, "grok") && !a_find(a, "rope.scaling.yarn_beta_fast")) s.beta_fast = 8.0f;
@@ -79,7 +84,7 @@ static const float *rope_for(arch *a, float base, int64_t rot, int plain, const 
     s.attn_factor = 1.0f; s.log_mult = 1.0f;
     float *tab = a_rope(a, rot, base, freqs, plain ? NULL : &s);
     if (size != 1.0f) for (int64_t i = 0; i < a->n_ctx * rot; i++) tab[i] *= size;
-    made[n++] = (table){base, rot, plain, freqs, tab};
+    made[n++] = (table){a, base, rot, plain, freqs, tab};
     return tab;
 }
 
@@ -319,7 +324,7 @@ static void load(arch *a) {
     if (d->pl > most_g) most_g = d->pl;
     a_widen(a, wide);
     d->q = a_batch(a, wide); d->k = a_batch(a, most_k); d->v = a_batch(a, most_k); d->g = a_batch(a, most_g);
-    d->h = a_batch(a, w); d->y = a_batch(a, w); d->h2 = a_batch(a, w); d->r = a_batch(a, w);
+    d->h = a_wide(a, w); d->y = a_wide(a, w); d->h2 = a_batch(a, w); d->r = a_batch(a, w);
     for (int64_t i = 0; i < a->n_layer; i++) {
         amoe *m = &d->l[i].moe;
         if (d->l[i].moe_norm) m->sh_x = d->h2;
@@ -339,10 +344,11 @@ static void norm(const model_t *d, float *y, const float *x, const float *w, con
     if (b) k_axpy(y, b, (size_t)n, 1.0f);
 }
 
-typedef struct { const layer *l; float *q, *k, *v; int64_t qs, ks; } larg;
+typedef struct { const layer *l; float *q, *k, *v; int64_t qs, ks, at; } larg;     // at: of the first token in x, h and y, which have the whole pass
 static void start_job(actx *c, int64_t t, void *p) {
     const arch *a = c->a; const model_t *d = a->priv; const layer *l = ((larg *)p)->l;
     int64_t w = a->n_embd;
+    t += ((larg *)p)->at;
     if (l->moe.route && !l->route_norm) memcpy(d->r + t * w, a->x + t * w, (size_t)w * 4);      // this router reads x as it is before the layer
     norm(d, d->h + t * w, a->x + t * w, l->attn_norm, l->attn_norm_b, w, a->eps);
 }
@@ -390,6 +396,7 @@ static void gate_job(actx *c, int64_t t, void *p) {         // the attention's o
 static void half_job(actx *c, int64_t t, void *p) {         // x += attention, and what the feed-forward block reads
     const arch *a = c->a; const model_t *d = a->priv; const layer *l = ((larg *)p)->l;
     int64_t w = a->n_embd;
+    t += ((larg *)p)->at;
     float *x = a->x + t * w, *y = d->y + t * w;
     if (l->ob) k_axpy(y, l->ob, (size_t)w, 1.0f);
     if (d->attn_scale != 1.0f) k_scale(y, (size_t)w, d->attn_scale);
@@ -407,6 +414,7 @@ static void half_job(actx *c, int64_t t, void *p) {         // x += attention, a
 static void end_job(actx *c, int64_t t, void *p) {          // x += feed-forward block
     const arch *a = c->a; const model_t *d = a->priv; const layer *l = ((larg *)p)->l;
     int64_t w = a->n_embd;
+    t += ((larg *)p)->at;
     float *x = a->x + t * w, *y = d->y + t * w;
     if (l->chunk.n_exp) k_add(y, d->h2 + t * w, (size_t)w);
     if (l->ffn_scale != 1.0f) k_scale(y, (size_t)w, l->ffn_scale);
@@ -441,54 +449,133 @@ static void pl_end_job(actx *c, int64_t t, void *p) {
     if (l->out_scale != 1.0f) k_scale(x, (size_t)w, l->out_scale);
 }
 
-static void pass(actx *c) {
+static int apart(const layer *l) { return l->lat_down.w || l->chunk.n_exp; }        // more than experts between the attention and end_job
+static const amoe *moe_of(const arch *a, int64_t i) { const layer *l = &((const model_t *)a->priv)->l[i]; return apart(l) ? NULL : &l->moe; }
+static int cuts(const arch *a, const model_t *d) {          // can the experts have more tokens at once than the attention?
+    for (int64_t i = 0; i < a->n_layer; i++) {
+        const layer *l = &d->l[i];
+        if (apart(l) || l->value.n_exp || l->msa.q.w || l->moe_norm || l->route_norm || l->moe.route || l->kv != &l->own) return 0;
+    }
+    return !d->pl;
+}
+static void ending(actx *c, larg *g) {
+    const arch *a = c->a; const model_t *d = a->priv; const layer *l = g->l;
+    int64_t w = a->n_embd;
+    a_for(c, c->n, end_job, g);
+    if (!d->pl) return;
+    a_mul(c, &l->pl_gate, a->x, w, d->g, A_STRIDE(d->pl));
+    a_prep_after(c, pl_gate_job, g, d->g, A_STRIDE(d->pl), d->pl);
+    a_mulp(c, &l->pl_out, d->y, w);
+    a_barrier(c);
+    a_for(c, c->n, pl_end_job, g);
+}
+
+static int32_t predict_top_expert(const model_t *d, const layer *l, const float *x, int64_t w, float eps) {
+    static float pf_buf[2 * 32768];
+    const amoe *m = &l->moe;
+    const mat *inp = &m->inp;
+    int64_t n = m->n_exp;
+    if (n <= 0 || n > 512 || inp->cols != w || w > 32768) return -1;
+    float *nx = pf_buf;
+    float scores[512];
+    if (l->ffn_norm) norm(d, nx, x, l->ffn_norm, l->ffn_norm_b, w, eps);
+    else memcpy(nx, x, (size_t)w * 4);
+    if (inp->type == TYPE_BF16 && !(w & 15) && !(n & 3)) {
+        for (int64_t r = 0; r < n; r += 4)
+            k_bf16_dot4((const uint16_t *)(inp->w + r * inp->rb), (size_t)inp->rb, nx, (size_t)w, scores + r, 1.0f);
+    } else if (inp->type == TYPE_F32) {
+        for (int64_t r = 0; r < n; r++)
+            scores[r] = k_dotf((const float *)(inp->w + r * inp->rb), nx, (size_t)w);
+    } else {
+        float *row = nx + w;
+        for (int64_t r = 0; r < n; r++) {
+            bare_dequant_row(inp->type, inp->w + r * inp->rb, w, row);
+            scores[r] = k_dotf(row, nx, (size_t)w);
+        }
+    }
+    if (m->inp_b) k_axpy(scores, m->inp_b, (size_t)n, 1.0f);
+    if (m->probs_b && (m->by_logits || m->bias_on_logits)) k_axpy(scores, m->probs_b, (size_t)n, 1.0f);
+    int32_t best = 0;
+    float best_v = scores[0];
+    for (int64_t r = 1; r < n; r++) if (scores[r] > best_v) { best_v = scores[r]; best = (int32_t)r; }
+    return best;
+}
+
+static void prefetch_moe_job(actx *c, int64_t j, void *p) {
+    (void)j;
+    int64_t i = (int64_t)(intptr_t)p;
+    const arch *a = c->a;
+    const model_t *d = a->priv;
+    if (!a_stream_prefetch_idle()) return;
+    int64_t lim = i + 6 < a->n_layer ? i + 6 : a->n_layer;
+    for (int64_t k = i; k < lim; k++) {
+        const layer *lk = &d->l[k];
+        if (!lk->moe.live || lk->moe.route || lk->moe_norm || apart(lk)) break;
+        int32_t best = predict_top_expert(d, lk, a->x, a->n_embd, a->eps);
+        if (best < 0) break;
+        if (!a_stream_prefetch(lk->moe.live, best)) break;
+    }
+}
+
+static void part(actx *c, int64_t i, int64_t from) {
     arch *a = c->a;
     model_t *d = a->priv;
     int64_t w = a->n_embd, n = c->n;
+    if (i) ending(c, &(larg){.l = &d->l[i - 1], .at = from});
+    if (i == a->n_layer) return;
+    layer *l = &d->l[i];
+    if (n == 1 && l->moe.live && !model_memory) a_for_nowait(c, 1, prefetch_moe_job, (void *)(intptr_t)i);
+    int64_t qd = l->n_head * l->head, kd = l->n_kv * l->head, qs = A_STRIDE(l->qkv.w ? qd + 2 * kd : qd), ks = A_STRIDE(kd);
+    larg g = {l, d->q, d->k, d->v, qs, ks, from};
+    a_prep_after(c, start_job, &g, d->h + from * w, w, w);
+    if (l->gate.w) a_mulp(c, &l->gate, d->g, A_STRIDE(l->gate.rows));
+    if (l->msa.q.w) a_msa_mulp(c, &l->msa);
+    if (l->qkv.w) { a_mulp(c, &l->qkv, d->q, qs); g.k = d->q + qd; g.v = g.k + kd; g.ks = ks = qs; }
+    else {
+        a_mulp(c, &l->q, d->q, qs);
+        if (l->k.w) a_mulp(c, &l->k, d->k, ks); else g.k = NULL;
+        if (l->v.w) a_mulp(c, &l->v, d->v, ks); else if (!g.k) g.v = NULL;
+    }
+    a_barrier(c);
+    if (l->value.n_exp) a_moe(c, &l->value, d->h, d->v);
+    aattn at = {.kv = l->kv, .n_head = l->n_head, .q = g.q, .qs = qs, .k = g.k, .v = g.v, .ks = ks, .vs = ks, .scale = d->keys_scale, .cap = d->keys_cap,
+                .rope = d->flags & ROPE_FIRST ? NULL : l->rope, .rot = l->rot, .interleaved = (d->flags & PAIRS) != 0,
+                .sink = l->sink, .out = d->q, .os = qs, .first = qkv_job, .arg = &g};
+    if (l->msa.q.w) a_msa_choose(c, &l->msa, &at);
+    a_ahead(c, &l->o);
+    a_attend(c, &at);
+    a_prep_after(c, l->gate.w ? gate_job : NULL, &g, d->q, qs, qd);
+    a_mulp(c, &l->o, d->y + from * w, w);
+    a_ahead(c, &l->moe.inp);
+    a_barrier(c);
+    a_for(c, n, half_job, &g);
+    if (!apart(l)) return;                  // a_long goes on
+    if (l->lat_down.w) {
+        a_mul(c, &l->lat_down, d->h, w, d->lat, l->moe.dim);
+        a_moe(c, &l->moe, d->lat, d->lat2);
+        a_mul(c, &l->lat_up, d->lat2, l->moe.dim, d->y, w);
+    } else a_moe(c, &l->moe, d->h, d->y);
+    if (l->chunk.n_exp) a_moe(c, &l->chunk, d->h, d->h2);
+}
+static along long_of(const model_t *d) { return (along){part, moe_of, d->h, d->y}; }
+
+static void pass(actx *c) {
+    arch *a = c->a;
+    model_t *d = a->priv;
+    along g = long_of(d);
     if (d->pl) {
-        a_mul(c, &d->pl_proj, a->x, w, d->pls, A_STRIDE(d->pl * a->n_layer));
-        a_for(c, n, pl_embd_job, NULL);
+        a_mul(c, &d->pl_proj, a->x, a->n_embd, d->pls, A_STRIDE(d->pl * a->n_layer));
+        a_for(c, c->n, pl_embd_job, NULL);
     }
-    for (int64_t i = 0; i < a->n_layer; i++) {
-        layer *l = &d->l[i];
-        int64_t qd = l->n_head * l->head, kd = l->n_kv * l->head, qs = A_STRIDE(l->qkv.w ? qd + 2 * kd : qd), ks = A_STRIDE(kd);
-        larg g = {l, d->q, d->k, d->v, qs, ks};
-        a_prep_after(c, start_job, &g, d->h, w, w);
-        if (l->gate.w) a_mulp(c, &l->gate, d->g, A_STRIDE(l->gate.rows));
-        if (l->msa.q.w) a_msa_mulp(c, &l->msa);
-        if (l->qkv.w) { a_mulp(c, &l->qkv, d->q, qs); g.k = d->q + qd; g.v = g.k + kd; g.ks = ks = qs; }
-        else {
-            a_mulp(c, &l->q, d->q, qs);
-            if (l->k.w) a_mulp(c, &l->k, d->k, ks); else g.k = NULL;
-            if (l->v.w) a_mulp(c, &l->v, d->v, ks); else if (!g.k) g.v = NULL;
-        }
-        a_barrier(c);
-        if (l->value.n_exp) a_moe(c, &l->value, d->h, d->v);
-        aattn at = {.kv = l->kv, .n_head = l->n_head, .q = g.q, .qs = qs, .k = g.k, .v = g.v, .ks = ks, .vs = ks, .scale = d->keys_scale, .cap = d->keys_cap,
-                    .rope = d->flags & ROPE_FIRST ? NULL : l->rope, .rot = l->rot, .interleaved = (d->flags & PAIRS) != 0,
-                    .sink = l->sink, .out = d->q, .os = qs, .first = qkv_job, .arg = &g};
-        if (l->msa.q.w) a_msa_choose(c, &l->msa, &at);
-        a_attend(c, &at);
-        a_prep_after(c, l->gate.w ? gate_job : NULL, &g, d->q, qs, qd);
-        a_mulp(c, &l->o, d->y, w);
-        a_barrier(c);
-        a_for(c, n, half_job, &g);
-        if (l->lat_down.w) {
-            a_mul(c, &l->lat_down, d->h, w, d->lat, l->moe.dim);
-            a_moe(c, &l->moe, d->lat, d->lat2);
-            a_mul(c, &l->lat_up, d->lat2, l->moe.dim, d->y, w);
-        } else a_moe(c, &l->moe, d->h, d->y);
-        if (l->chunk.n_exp) a_moe(c, &l->chunk, d->h, d->h2);
-        a_for(c, n, end_job, &g);
-        if (!d->pl) continue;
-        a_mul(c, &l->pl_gate, a->x, w, d->g, A_STRIDE(d->pl));
-        a_prep_after(c, pl_gate_job, &g, d->g, A_STRIDE(d->pl), d->pl);
-        a_mulp(c, &l->pl_out, d->y, w);
-        a_barrier(c);
-        a_for(c, n, pl_end_job, &g);
-    }
+    a_long(c, &g);
     a_output(c);
+}
+static void load_all(arch *a) {
+    a_long_load(a);
+    load(a);
+    along g = long_of(a->priv);
+    a_long_open(a, cuts(a, a->priv), &g);
 }
 const archdef arch_moe = {" qwen3moe qwen3vlmoe olmoe qwen2moe llama+moe mistral3+moe phimoe granite+moe granitemoe+moe ernie4_5-moe hunyuan-moe gpt-oss"
                           " gemma4+moe glm4moe hy_v3 dots1 bailingmoe2 minicpm+moe minicpm5_moe k2-horizon+moe minimax-m2 minimax-m3 laguna flint step35 mimo2 ergo exaone-moe"
-                          " maple mellum cohere2moe afmoe smallthinker llama4 arctic dbrx grok grovemoe bailingmoe beam bienenelfe1 maion-coder rnd1 llada-moe refact+moe ", load, pass, NULL};
+                          " maple mellum cohere2moe afmoe smallthinker llama4 arctic dbrx grok grovemoe bailingmoe beam bienenelfe1 maion-coder rnd1 llada-moe refact+moe ", load_all, pass, NULL};

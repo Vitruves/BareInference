@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Nemochonk: three residual streams with fixed weights. Delta nets that learn three pairs per token, attention with one head of
 // keys that reads the best tokens, experts in a latent space whose router looks at the streams before the attention.
 #include "hc.h"

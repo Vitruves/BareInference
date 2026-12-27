@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Universal GGUF v2/v3 loader: parses any Transformer / Gated-Delta-Net / Gemma-4 architecture
 // and any GGML quantization format, delegating all tensor conversion, repacking, and thread setup
 // to the hand-written ARM64 NEON assembly routines in dequant.S, quant.S, kernels.S, amx.S, and gguf.S.
@@ -22,7 +26,7 @@
 // Assembly helpers in gguf.S
 extern void bare_start_c(engine *e);
 extern const char *cli_type(int64_t type);
-int model_no_fetch, model_cpu;
+int model_no_fetch, model_cpu, model_gpu_only;
 
 static const uint8_t *gtake(gfile *f, uint64_t n) {
     if (n > (uint64_t)(f->end - f->cur)) bare_fail("truncated GGUF file", 0, 0);
@@ -249,6 +253,8 @@ static const uint8_t *load_mat(const gfile *f, arena *a, model *m, const char *n
     if (t != TYPE_Q8_0) m->all_q8 = 0;
     if (t != TYPE_B8) m->all_b8 = 0;
     if (t == TYPE_F32) m->has_f32 = 1;
+    if (t == TYPE_VQ2S || t == TYPE_VQ3S) bare_rotated = 1;
+    if (t == TYPE_Q8_0 || t == TYPE_B8 || t == TYPE_B16 || t == TYPE_B12) m->no_lo = 0;
     if (!bt && ((rows & 3) || (t != TYPE_Q8_0 && t != TYPE_Q4_0 && t != TYPE_Q4_1 && t != TYPE_Q5_K && t != TYPE_Q4_K)))
         *has_other = 1;
     return half ? half : raw;
@@ -345,7 +351,7 @@ void model_load(engine *e, tokenizer *t, const char *path, int64_t n_ctx, int64_
     uint32_t magic = gu32(&gf), ver = gu32(&gf);
     int bare = magic == BARE_MAGIC;                 // unified .bare format (see bare.S)
     if (!bare && magic != GGUF_MAGIC) bare_fail("%s is not a GGUF or .bare/.br file, or was not finished", (int64_t)path, 0);
-    if (bare ? (ver != BARE_VERSION) : (ver != 2 && ver != 3))
+    if (ver != 2 && ver != 3)
         bare_fail("version %lld of this format is not supported", ver, 0);
     gf.n_tensors = gu64(&gf);
     gf.n_kv = gu64(&gf);
@@ -739,6 +745,7 @@ void model_load(engine *e, tokenizer *t, const char *path, int64_t n_ctx, int64_
     m->arena = ar.base;
     m->all_q8 = 1;
     m->all_b8 = 1;
+    m->no_lo = 1;
     m->is_bare = bare;
     int has_other = 0;
 
@@ -948,7 +955,7 @@ void model_load(engine *e, tokenizer *t, const char *path, int64_t n_ctx, int64_
     e->h = bare_alloc((size_t)MAX_BATCH * (size_t)e->width * 4);
     e->h2 = bare_alloc((size_t)MAX_BATCH * (size_t)e->width * 4);
     if (m->qmax > 0) e->qh = bare_alloc((size_t)MAX_BATCH * (size_t)m->qmax * 2);
-    e->pack = bare_alloc((size_t)(MAX_BATCH / 8) * (size_t)(e->width / 32) * PACK_BLOCK + (size_t)e->width * 4);
+    e->pack = bare_alloc((size_t)PACK_BYTES(e->width));
     e->zeros = bare_alloc((size_t)e->width * 4);
     float *ones = bare_alloc((size_t)e->width * 4);
     for (int64_t i = 0; i < e->width; i++) ones[i] = 1.0f;
@@ -1140,8 +1147,13 @@ static void put_hi1(uint8_t *dst_hi1, int r, const uint8_t hb[32]) {
 static void put_f16(uint8_t *dst, float v) { __fp16 h = (__fp16)v; memcpy(dst, &h, 2); }
 
 static void pack_b_row_f32(int64_t dst_type, const float *frow, int64_t nb, int r, uint8_t *tile) {
-    if (dst_type == TYPE_VQ2) { k_vq2_pack_row(frow, nb, r, tile); return; }
-    if (dst_type == TYPE_VQ3) { k_vq3_pack_row(frow, nb, r, tile); return; }
+    if (dst_type == TYPE_VQ2)  { k_vq2_pack_row(frow, nb, r, tile); return; }
+    if (dst_type == TYPE_VQ3)  { k_vq3_pack_row(frow, nb, r, tile); return; }
+    if (dst_type == TYPE_B12)  { k_b12_pack_row(frow, nb, r, tile); return; }
+    if (dst_type == TYPE_B4S)  { k_b4s_pack_row(frow, nb, r, tile); return; }
+    if (dst_type == TYPE_B4AS) { k_b4as_pack_row(frow, nb, r, tile); return; }
+    if (dst_type == TYPE_VQ2S) { k_vq2s_pack_row(frow, nb, r, tile); return; }
+    if (dst_type == TYPE_VQ3S) { k_vq3s_pack_row(frow, nb, r, tile); return; }
     for (int64_t b = 0; b < nb; b++) {
         const float *x = frow + b * 32;
         if (dst_type == TYPE_B16) {
@@ -1240,6 +1252,61 @@ void bare_untile(int64_t type, const uint8_t *tile, int64_t cols, int64_t rows, 
                 get_hi1(l1, r, ql);
                 for (int i = 0; i < 32; i++)
                     x[i] = d * (float)(((int)qh[i] << 2 | (int)qm[i] << 1 | (int)ql[i]) - 8);
+            }
+        }
+        return;
+    }
+    if (type == TYPE_B12) {
+        for (int r = 0; r < (int)rows; r++) k_b12_unpack_row(tile, cols / 32, r, out + r * cols);
+        return;
+    }
+    if (is_bare_v3_tile(type)) {
+        int64_t block = bare_type_row_bytes(type, 128) * 32;
+        int64_t nb128 = cols >> 7;
+        for (int64_t sb = 0; sb < nb128; sb++) {
+            const uint8_t *w = tile + sb * block;
+            for (int r = 0; r < (int)rows; r++) {
+                __fp16 hd, hm;
+                memcpy(&hd, w + 2 * r, 2);
+                float d = hd, m = 0.0f;
+                if (type == TYPE_B4AS) { memcpy(&hm, w + 64 + 2 * r, 2); m = hm; }
+                float *xr = out + r * cols + sb * 128;
+                for (int j = 0; j < 4; j++) {
+                    float *x = xr + j * 32;
+                    uint8_t q[32];
+                    if (type == TYPE_B4S) {
+                        get_lo4(w + 64 + j * 512, r, q);
+                        for (int i = 0; i < 32; i++) {
+                            int v = (int)q[i]; if (v >= 8) v -= 16;
+                            x[i] = d * (float)v;
+                        }
+                    } else if (type == TYPE_B4AS) {
+                        get_lo4(w + 128 + j * 512, r, q);
+                        for (int i = 0; i < 32; i++) x[i] = d * (float)q[i] + m;
+                    } else if (type == TYPE_VQ2S) {
+                        const uint8_t *q0 = w + 64 + j * 256 + 4 * r, *q1 = q0 + 128;
+                        for (int k = 0; k < 4; k++) {
+                            uint8_t a = q0[k] & 15u, b_ = q0[k] >> 4, c = q1[k] & 15u, e_ = q1[k] >> 4;
+                            x[ 0 + 2 * k] = d * (float)bare_vq2_cb0[a];  x[ 1 + 2 * k] = d * (float)bare_vq2_cb1[a];
+                            x[ 8 + 2 * k] = d * (float)bare_vq2_cb0[c];  x[ 9 + 2 * k] = d * (float)bare_vq2_cb1[c];
+                            x[16 + 2 * k] = d * (float)bare_vq2_cb0[b_]; x[17 + 2 * k] = d * (float)bare_vq2_cb1[b_];
+                            x[24 + 2 * k] = d * (float)bare_vq2_cb0[e_]; x[25 + 2 * k] = d * (float)bare_vq2_cb1[e_];
+                        }
+                    } else { // TYPE_VQ3S
+                        const uint8_t *q0 = w + 64 + j * 384 + 4 * r, *q1 = q0 + 128, *qh = q0 + 256;
+                        for (int k = 0; k < 4; k++) {
+                            uint8_t a  = (uint8_t)((q0[k] & 15u) | ((qh[k] & 3u) << 4));
+                            uint8_t b_ = (uint8_t)((q0[k] >> 4)  | (((qh[k] >> 2) & 3u) << 4));
+                            uint8_t c  = (uint8_t)((q1[k] & 15u) | (((qh[k] >> 4) & 3u) << 4));
+                            uint8_t e_ = (uint8_t)((q1[k] >> 4)  | ((qh[k] >> 6) << 4));
+                            x[ 0 + 2 * k] = d * (float)bare_vq3_cb0[a];  x[ 1 + 2 * k] = d * (float)bare_vq3_cb1[a];
+                            x[ 8 + 2 * k] = d * (float)bare_vq3_cb0[c];  x[ 9 + 2 * k] = d * (float)bare_vq3_cb1[c];
+                            x[16 + 2 * k] = d * (float)bare_vq3_cb0[b_]; x[17 + 2 * k] = d * (float)bare_vq3_cb1[b_];
+                            x[24 + 2 * k] = d * (float)bare_vq3_cb0[e_]; x[25 + 2 * k] = d * (float)bare_vq3_cb1[e_];
+                        }
+                    }
+                }
+                if (type == TYPE_VQ2S || type == TYPE_VQ3S) k_wht32(xr, 128);
             }
         }
         return;
@@ -1563,6 +1630,22 @@ static void v2_stream_worker(void *arg, size_t wid) {
                     }
                 }
                 covered = seg_end;
+            } else if (part->dst_type == TYPE_Q8_0 && !part->from) {     // small_words
+                int64_t rb = bare_type_row_bytes(TYPE_Q8_0, part->cols), src_rb = bare_type_row_bytes(part->src_type, part->cols);
+                int64_t r0 = (covered - part->at) / rb, r1 = (seg_end - part->at + rb - 1) / rb;
+                const uint8_t *src = part->src + r0 * src_rb;
+                if (st->in_fd >= 0) src = v2_read_slice(st, &in_buf, &in_cap, (int64_t)(part->src - st->in_base) + r0 * src_rb, (r1 - r0) * src_rb);
+                float *x = malloc((size_t)part->cols * 4);
+                if (!x) bare_fail("out of memory", 0, 0);
+                if (!src) { free(x); failed = 1; break; }
+                for (int64_t r = r0; r < r1; r++, src += src_rb) {
+                    int64_t a = part->at + r * rb, b = a + rb, from = a > s0 ? a : s0, to = b < s1 ? b : s1;
+                    bare_dequant_row(part->src_type, src, part->cols, x);
+                    k_quant_q8_row(x, part->cols, tile_tmp);
+                    memcpy(out_buf + (from - s0), tile_tmp + (from - a), (size_t)(to - from));
+                }
+                free(x);
+                covered = seg_end;
             } else {
                 int64_t tile_bytes = bare_type_row_bytes(part->dst_type, part->cols) * 32;
                 int64_t src_rb = bare_type_row_bytes(part->src_type, part->cols);
@@ -1626,55 +1709,83 @@ static void v2_stream_worker(void *arg, size_t wid) {
     free(out_buf); free(in_buf); free(tile_tmp);
 }
 
-static int64_t choose_bare_type(int64_t src_t, int64_t mode) {
+// F16 and F32 files are often made from BF16: then their numbers have 8 bits of precision too, and B12 holds them. One row in 64 tells
+static int short_floats;
+static void look_for_short_floats(const gfile *f) {
+    int64_t seen = 0;
+    short_floats = 0;
+    for (uint64_t i = 0; i < f->n_tensors; i++) {
+        const gtensor *t = &f->tensors[i];
+        const source *s = f->from ? f->from + i : NULL;
+        int64_t type = s ? s->type : t->type, cols = (int64_t)t->dims[0], rows = (int64_t)t->dims[1];
+        if (t->len < 5 || memcmp(t->name, "blk.", 4) || rows < 2 || cols % 32 || (type != TYPE_F16 && type != TYPE_F32) || (s && (s->bits || s->plus != 0))) continue;
+        const uint8_t *data = s ? s->data : f->data + t->off;
+        for (int64_t r = 0; r < rows; r += 64) {
+            const uint8_t *p = data + r * bare_type_row_bytes(type, cols);
+            uint32_t more = 0;                              // any bit beyond the 8
+            if (type == TYPE_F32) for (int64_t c = 0; c < cols; c++) { uint32_t u; memcpy(&u, p + 4 * c, 4); more |= u & 0xffff; }
+            else for (int64_t c = 0; c < cols; c++) { uint16_t u; memcpy(&u, p + 2 * c, 2); if (u & 0x7c00) more |= u & 7; }
+            if (more) return;
+        }
+        seen++;
+    }
+    short_floats = seen > 0;
+}
+
+static int64_t choose_bare_type(int64_t src_t, int64_t mode, int64_t cols) {
+    int ok128 = !(cols & 127);
     switch (mode) {
-    case PACK_B2:  return TYPE_B2;
-    case PACK_B3:  return TYPE_B3;
-    case PACK_B4:  return TYPE_B4;
-    case PACK_BP4: return TYPE_BP4;
-    case PACK_B4A: return TYPE_B4A;
-    case PACK_B5:  return TYPE_B5;
-    case PACK_B6:  return TYPE_B6;
-    case PACK_B8:  return TYPE_B8;
-    case PACK_B16: return TYPE_B16;
-    case PACK_VQ2: return TYPE_VQ2;
-    case PACK_VQ3: return TYPE_VQ3;
+    case PACK_B2:   return TYPE_B2;
+    case PACK_B3:   return TYPE_B3;
+    case PACK_B4:   return TYPE_B4;
+    case PACK_BP4:  return TYPE_BP4;
+    case PACK_B4A:  return TYPE_B4A;
+    case PACK_B5:   return TYPE_B5;
+    case PACK_B6:   return TYPE_B6;
+    case PACK_B8:   return TYPE_B8;
+    case PACK_B16:  return TYPE_B16;
+    case PACK_B12:  return TYPE_B12;
+    case PACK_VQ2:  return TYPE_VQ2;
+    case PACK_VQ3:  return TYPE_VQ3;
+    case PACK_B4S:  return ok128 ? TYPE_B4S  : TYPE_B4;
+    case PACK_B4AS: return ok128 ? TYPE_B4AS : TYPE_B4A;
+    case PACK_VQ2S: return ok128 ? TYPE_VQ2S : TYPE_VQ2;
+    case PACK_VQ3S: return ok128 ? TYPE_VQ3S : TYPE_VQ3;
     default: break;
     }
-    // PACK_AUTO: 1-to-1 exact bit-width native Apple M3 hardware tile for ALL 20 GGML quantizations!
+    // PACK_AUTO loses nothing: the tile that holds the same codes, or the matrix as it is when there is none (scales for 16
+    // weights: Q2_K, Q3_K, Q6_K; the tables of IQ2 and IQ3). Q4_K, Q5_K and IQ4_XS: their scales become one 16-bit number, which moves a weight by 0.02 %
     switch (src_t) {
-    case TYPE_Q2_K: case TYPE_TQ1_0: case TYPE_TQ2_0: return TYPE_B2;
-    case TYPE_Q3_K:                                   return TYPE_B3;
     case TYPE_Q4_0:                                   return TYPE_B4;
     case TYPE_Q4_1: case TYPE_Q4_K:                   return TYPE_B4A;
-    case TYPE_IQ3_XXS: case TYPE_IQ3_S:               return TYPE_B4A;     // 16 values at equal distances: B3 has only 8
     case TYPE_IQ4_NL: case TYPE_IQ4_XS:               return TYPE_B4I;
     case TYPE_MXFP4:                                  return TYPE_B4M;
     case TYPE_Q5_0: case TYPE_Q5_1: case TYPE_Q5_K:   return TYPE_B5;
-    case TYPE_Q6_K:                                   return TYPE_B6;
     case TYPE_Q8_0:                                   return TYPE_B8;
-    case TYPE_F16: case TYPE_BF16: case TYPE_F32:     return TYPE_B16;
-    default:                                          return TYPE_B8;
+    case TYPE_BF16:                                   return TYPE_B12;
+    case TYPE_F16: case TYPE_F32:                     return short_floats ? TYPE_B12 : TYPE_B16;
+    default:                                          return src_t;
     }
 }
 
 static int64_t choose_bare_type_for(const gtensor *t, int64_t n_layer, int64_t mode) {
+    int ok128 = !((int64_t)t->dims[0] & 127);
     if (mode == PACK_VQ2M) {
-        // Smart sensitivity-aware mixed VQ2 (~3.05 bpw):
-        //   - First & last layer + residual output projections (attn_output, ssm_out): B4 (4.50 bpw)
-        //   - Middle-layer FFN expansions (ffn_gate, ffn_up, ffn_gate_up): VQ2 (2.50 bpw, 46% of layer weights!)
-        //   - Remaining middle-layer projections (ffn_down, attn_q/k/v/qkv/gate, ssm_alpha/beta): B3 (3.50 bpw)
+        // Smart sensitivity-aware Hadamard-rotated mixed VQ2S (~2.65 bpw on .bare v3!):
+        //   - First & last layer + residual output projections (attn_output, ssm_out): B4S (4.125 bpw)
+        //   - Middle-layer FFN expansions (ffn_gate, ffn_up, ffn_gate_up): VQ2S (2.125 bpw, Hadamard-rotated!)
+        //   - Remaining middle-layer projections (ffn_down, attn_q/k/v/qkv/gate, ssm_alpha/beta): VQ3S (3.125 bpw)
         int64_t layer = -1;
         if (t->len > 4 && memcmp(t->name, "blk.", 4) == 0) layer = strtoll(t->name + 4, NULL, 10);
-        if (layer <= 0 || layer >= n_layer - 1) return TYPE_B4;
+        if (layer <= 0 || layer >= n_layer - 1) return ok128 ? TYPE_B4S : TYPE_B4;
         if (memmem(t->name, (size_t)t->len, ".attn_output.", 13) || memmem(t->name, (size_t)t->len, ".ssm_out.", 9))
-            return TYPE_B4;
+            return ok128 ? TYPE_B4S : TYPE_B4;
         if (memmem(t->name, (size_t)t->len, ".ffn_gate.", 10) || memmem(t->name, (size_t)t->len, ".ffn_up.", 8)
          || memmem(t->name, (size_t)t->len, ".ffn_gate_up.", 13))
-            return TYPE_VQ2;
-        return TYPE_B3;
+            return ok128 ? TYPE_VQ2S : TYPE_VQ2;
+        return ok128 ? TYPE_VQ3S : TYPE_B3;
     }
-    return choose_bare_type(t->type, mode);
+    return choose_bare_type(t->type, mode, (int64_t)t->dims[0]);
 }
 
 static int is_packable_layer_mat(const gtensor *t, int64_t mode) {
@@ -1684,6 +1795,12 @@ static int is_packable_layer_mat(const gtensor *t, int64_t mode) {
     if ((t->dims[0] & 31) != 0) return 0;
     if (is_bare_tile(t->type) && mode == PACK_AUTO) return 0;
     return 1;
+}
+
+// 16-bit word embeddings would be most of a small model whose layers have few bits: they get 8, as from a folder (hub.c)
+static int small_words(const gtensor *t, int64_t mode) {
+    if (mode == PACK_AUTO || mode == PACK_B16 || (t->type != TYPE_F16 && t->type != TYPE_BF16 && t->type != TYPE_F32) || t->dims[0] % 32) return 0;
+    return (t->len == 17 && !memcmp(t->name, "token_embd.weight", 17)) || (t->len == 13 && !memcmp(t->name, "output.weight", 13));
 }
 
 static int64_t pack_bare_dir(const gfile *f, int64_t n_layer, const char *path, int64_t mode, int in_fd) {
@@ -1708,7 +1825,7 @@ static int64_t pack_bare_dir(const gfile *f, int64_t n_layer, const char *path, 
     for (int64_t i = 0; i < n; i++) {
         if (is_packable_layer_mat(&f->tensors[i], mode)) {
             is_mat[i] = 1;
-            n_changed += f->tensors[i].type != choose_bare_type_for(&f->tensors[i], n_layer, mode);
+            n_changed += mode == PACK_AUTO || f->tensors[i].type != choose_bare_type_for(&f->tensors[i], n_layer, mode);    // auto: at least in the order they are read
         }
     }
     if (!n_changed) { free(h); free(is_mat); free(placed); free(parts); free(part_tidx); return 0; }
@@ -1718,11 +1835,11 @@ static int64_t pack_bare_dir(const gfile *f, int64_t n_layer, const char *path, 
     // 2. Place all non-matrix tensors first (vectors, embeddings, output, ple, conv1d), 64-byte aligned
     for (int64_t i = 0; i < n; i++) if (!is_mat[i]) {
         const gtensor *t = &f->tensors[i];
-        int64_t rows = (int64_t)(t->dims[1] * t->dims[2] * t->dims[3]);
-        int64_t rb = bare_type_row_bytes(t->type, (int64_t)t->dims[0]);
+        int64_t rows = (int64_t)(t->dims[1] * t->dims[2] * t->dims[3]), to = small_words(t, mode) ? TYPE_Q8_0 : t->type;
+        int64_t rb = bare_type_row_bytes(to, (int64_t)t->dims[0]);
         int64_t bytes = rb * rows;
         at = round_up(at, 64);
-        parts[count] = (v2_part){f->data + t->off, at, bytes, (int64_t)t->dims[0], rows, t->type, t->type, f->from ? f->from + i : NULL};
+        parts[count] = (v2_part){f->data + t->off, at, bytes, (int64_t)t->dims[0], rows, t->type, to, f->from ? f->from + i : NULL};
         part_tidx[count] = i;
         count++;
         placed[i] = 1;
@@ -1741,7 +1858,7 @@ static int64_t pack_bare_dir(const gfile *f, int64_t n_layer, const char *path, 
             if (k != 1 && k != 2) at = round_up(at, 16384);
             int64_t cols = (int64_t)t->dims[0], rows = (int64_t)t->dims[1];
             int64_t dst_t = choose_bare_type_for(t, n_layer, mode);
-            int64_t phys_rows = (rows + 31) & ~31;
+            int64_t phys_rows = is_bare_tile(dst_t) ? (rows + 31) & ~31 : rows;
             int64_t bytes = bare_type_row_bytes(dst_t, cols) * phys_rows;
             parts[count] = (v2_part){f->data + t->off, at, bytes, cols, rows, t->type, dst_t, f->from ? f->from + ti : NULL};
             part_tidx[count] = ti;
@@ -1755,7 +1872,7 @@ static int64_t pack_bare_dir(const gfile *f, int64_t n_layer, const char *path, 
         at = round_up(at, 16384);
         int64_t cols = (int64_t)t->dims[0], rows = (int64_t)t->dims[1];
         int64_t dst_t = choose_bare_type_for(t, n_layer, mode);
-        int64_t phys_rows = (rows + 31) & ~31;
+        int64_t phys_rows = is_bare_tile(dst_t) ? (rows + 31) & ~31 : rows;
         int64_t bytes = bare_type_row_bytes(dst_t, cols) * phys_rows;
         parts[count] = (v2_part){f->data + t->off, at, bytes, cols, rows, t->type, dst_t, f->from ? f->from + i : NULL};
         part_tidx[count] = i;
@@ -1871,7 +1988,7 @@ void gfile_parse(gfile *f, const uint8_t *base, size_t size, const char *path) {
     f->magic = gu32(f); f->version = gu32(f);
     if (!f->magic) bare_fail("%s was not finished: make it again", (int64_t)path, 0);
     if (f->magic != BARE_MAGIC && f->magic != GGUF_MAGIC) bare_fail("%s is not a GGUF or .bare/.br file", (int64_t)path, 0);
-    if (f->magic == BARE_MAGIC ? f->version != BARE_VERSION : f->version != 2 && f->version != 3)
+    if (f->version != 2 && f->version != 3)
         bare_fail("version %lld of this format is not supported", f->version, 0);
     f->n_tensors = gu64(f);
     f->n_kv = gu64(f);
@@ -1951,7 +2068,9 @@ static void pack_describe(const gfile *f, int64_t n_layer, int64_t mode,
         [PACK_B6]   = {"-b6", "B6"},     [PACK_B8]   = {"-b8", "B8"},
         [PACK_B16]  = {"-b16", "B16"},   [PACK_BP4]  = {"-bp4", "BP4"},
         [PACK_VQ2]  = {"-vq2", "VQ2"},   [PACK_VQ2M] = {"-vq2m", "VQ2M"},
-        [PACK_VQ3]  = {"-vq3", "VQ3"},
+        [PACK_VQ3]  = {"-vq3", "VQ3"},   [PACK_B4S]  = {"-b4s", "B4S"},
+        [PACK_B4AS] = {"-b4as", "B4AS"}, [PACK_VQ2S] = {"-vq2s", "VQ2S"},
+        [PACK_VQ3S] = {"-vq3s", "VQ3S"}, [PACK_B12] = {"-b12", "B12"},
     };
     if (mode > PACK_AUTO && mode < (int64_t)(sizeof by_mode / sizeof *by_mode)) {
         snprintf(suffix, suf_cap, "%s", by_mode[mode].suf);
@@ -1959,13 +2078,15 @@ static void pack_describe(const gfile *f, int64_t n_layer, int64_t mode,
         return;
     }
     struct { int64_t type; const char *suf, *lbl; int64_t bytes; } tally[] = {
-        {TYPE_B2, "-b2", "B2", 0},    {TYPE_B3, "-b3", "B3", 0},
-        {TYPE_B4, "-b4", "B4", 0},    {TYPE_B4A, "-b4a", "B4A", 0},
-        {TYPE_B4I, "-b4i", "B4I", 0}, {TYPE_B4M, "-b4m", "B4M", 0},
-        {TYPE_B5, "-b5", "B5", 0},    {TYPE_B6, "-b6", "B6", 0},
-        {TYPE_B8, "-b8", "B8", 0},    {TYPE_B16, "-b16", "B16", 0},
-        {TYPE_BP4, "-bp4", "BP4", 0}, {TYPE_VQ2, "-vq2", "VQ2", 0},
-        {TYPE_VQ3, "-vq3", "VQ3", 0},
+        {TYPE_B2, "-b2", "B2", 0},       {TYPE_B3, "-b3", "B3", 0},
+        {TYPE_B4, "-b4", "B4", 0},       {TYPE_B4A, "-b4a", "B4A", 0},
+        {TYPE_B4I, "-b4i", "B4I", 0},    {TYPE_B4M, "-b4m", "B4M", 0},
+        {TYPE_B5, "-b5", "B5", 0},       {TYPE_B6, "-b6", "B6", 0},
+        {TYPE_B8, "-b8", "B8", 0},       {TYPE_B16, "-b16", "B16", 0},
+        {TYPE_BP4, "-bp4", "BP4", 0},    {TYPE_VQ2, "-vq2", "VQ2", 0},
+        {TYPE_VQ3, "-vq3", "VQ3", 0},    {TYPE_B4S, "-b4s", "B4S", 0},
+        {TYPE_B4AS, "-b4as", "B4AS", 0}, {TYPE_VQ2S, "-vq2s", "VQ2S", 0},
+        {TYPE_VQ3S, "-vq3s", "VQ3S", 0}, {TYPE_B12, "-b12", "B12", 0},
     };
     enum { NT = sizeof tally / sizeof *tally };
     for (uint64_t i = 0; i < f->n_tensors; i++) {
@@ -2042,6 +2163,7 @@ int64_t bare_pack_file_ex(const char *in_path, const char *out_path, int64_t mod
 
     if (!stat(in_path, &st) && S_ISDIR(st.st_mode)) {
         hub_open(&f, in_path, mode);
+        look_for_short_floats(&f);
         pack_describe(&f, f.n_layer, mode, suffix, sizeof suffix, label, sizeof label);
         if (resolve_pack_out(out_path, stem, ext, suffix, out_buf, sizeof out_buf) != 0) {
             free(f.tensors); free((void *)f.base); errno = ENAMETOOLONG; return -1;
@@ -2061,6 +2183,7 @@ int64_t bare_pack_file_ex(const char *in_path, const char *out_path, int64_t mod
         if (bytes == -1) bare_fail("%.*s has an unsupported type or shape", (int64_t)f.tensors[i].len, (int64_t)f.tensors[i].name);
         if (bytes < 0) bare_fail("%.*s lies outside the file, which is truncated", (int64_t)f.tensors[i].len, (int64_t)f.tensors[i].name);
     }
+    if (f.magic == GGUF_MAGIC) look_for_short_floats(&f);
     pack_describe(&f, f.n_layer, mode, suffix, sizeof suffix, label, sizeof label);
     if (resolve_pack_out(out_path, stem, ext, suffix, out_buf, sizeof out_buf) != 0) {
         gfile_close(&f); errno = ENAMETOOLONG; return -1;

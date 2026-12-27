@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Exact Self-Speculative Decoding (--spec) using Bandwidth-Optimized OLR-W2 v2:
 //   - Self-draft: y = P_i8^T * alpha_eff + W2_g128 * r (2.125 bpw, non-temporal ldnp NEON,
 //     all P+E cores with dynamic work-stealing spin-barrier pool, zero extra model)

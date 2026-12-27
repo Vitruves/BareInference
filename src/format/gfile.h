@@ -1,10 +1,14 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // The directory of a mapped GGUF or .bare file: load.c.
 #pragma once
 #include <stdint.h>
 #include <string.h>
 
 #define BARE_MAGIC   0x45524142u                    // "BARE"
-#define BARE_VERSION 2
+#define BARE_VERSION 3
 #define GGUF_MAGIC   0x46554747u
 
 typedef struct { const char *name; uint64_t len; uint64_t dims[4]; int64_t type; uint64_t off; } gtensor;
@@ -31,7 +35,8 @@ void gfile_close(gfile *f);
 int64_t gfile_bytes(const gfile *f, const gtensor *t);      // of its weights; -1: unknown type or impossible shape, -2: outside the file
 const gtensor *find_tensor(const gfile *f, const char *name);
 
-static inline int is_bare_tile(int64_t type) { return (type >= 36 && type <= 47 && type != 39) || type == 50 || type == 51; }     // TYPE_B4..TYPE_BP4 + VQ2/VQ3, not MXFP4
+static inline int is_bare_tile(int64_t type) { return (type >= 36 && type <= 47 && type != 39) || (type >= 50 && type <= 56); }     // TYPE_B4..TYPE_BP4 + VQ2/VQ3 + v3 B4S..VQ3S, not MXFP4
+static inline int is_bare_v3_tile(int64_t type) { return type >= 52 && type <= 55; }                                                 // 32x128 superblock tiles (B4S, B4AS, VQ2S, VQ3S)
 
 // rows (1 to 32) x cols weights of a row of tiles
 void bare_untile(int64_t type, const uint8_t *tile, int64_t cols, int64_t rows, float *out);

@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // What the loaders share: see gguf.S.
 #pragma once
 #ifdef __ASSEMBLER__
@@ -52,6 +56,11 @@
 #define TYPE_BP4_H2 49
 #define TYPE_VQ2    50
 #define TYPE_VQ3    51
+#define TYPE_B4S    52
+#define TYPE_B4AS   53
+#define TYPE_VQ2S   54
+#define TYPE_VQ3S   55
+#define TYPE_B12    56
 
 // Locals of a loader, at x23.
 // Room is reserved for up to 12 extra scalars (V_MORE) and 8 extra dimensions (D_MORE)

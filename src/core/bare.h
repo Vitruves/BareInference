@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Layouts shared by the assembly engine and the C host. The offsets are checked against the C structs below.
 #ifndef BARE_H
 #define BARE_H
@@ -8,9 +12,18 @@
 #define CACHE_SPARE   2048    // bytes after the caches: the GPU reads blocks of 8 positions
 #define PACK_BLOCK    576     // 8 tokens x 32: high halves (256 bytes), 4 x [s0 s1 s0 s1] float scales, low halves
 #define PACK_LO       320
+#define ROTATED_BLOCK 36      // one token x 32 as VQ2S and VQ3S want it (k_quant_rotated): codes, after all of them the float scales. Of a single token
+                              // at 6 and 7 E_WIDTH of E_PACK; of several, one after the other, behind the PACK_BLOCKs of MAX_BATCH tokens
+#define PACK_BYTES(width) ((MAX_BATCH / 8) * ((width) / 32) * (PACK_BLOCK + 8 * ROTATED_BLOCK) + (width) * 4)
 #define AMX_MANY      32      // from this many tokens on, k_amx_columns has to follow k_amx_quant
+#ifndef __ARM_FEATURE_MATMUL_INT8
+#define BARE_M1       1       // built for the M1 (and all later chips): see m1.h
+#define AMX_FP_MIN    2       // without SMMLA the matrix unit is faster for any number of tokens but one
+#define AMX_FP_MIN_ANY 2
+#else
 #define AMX_FP_MIN    8       // minimum batch tokens for universal zero-copy AMX FP/GEMM engine (Q8/Q4)
 #define AMX_FP_MIN_ANY 4      // minimum batch tokens for non-Q8/Q4 types (Q6_K, IQ4, F16, BF16, etc.)
+#endif
 #define AMX_BLOCK     8704    // 256 rows x 32 columns: codes by column, then 256 fp16 scales (see amx.S)
 #define AMX_CODES     1024    // bytes before the codes in the activations of k_amx_quant
 #define W4_BLOCK      144     // 8 rows x 32 columns: 8 fp16 scales + 128 bytes (see quant.S)
@@ -24,10 +37,15 @@
 #define B4M_BLOCK     576     // .bare v2: 32x32 MXFP4 E2M1 LUT 4-bit SoA tile (64B sc + 512B idx4)        [4.50 bpw: MXFP4]
 #define B5_BLOCK      768     // .bare v2: 32x32 affine 5-bit SoA tile (64B sc + 64B mn + 512B lo4 + 128B hi1) [6.00 bpw: Q5_0/Q5_1/Q5_K]
 #define B6_BLOCK      832     // .bare v2: 32x32 sym 6-bit SoA tile (64B sc + 512B lo4 + 256B hi2)         [6.50 bpw: Q6_K]
+#define B12_BLOCK     1600    // .bare: 32x32, power of two for 32 weights + sign, 4-bit exponent, 7-bit mantissa: b12.c  [12.5 bpw: BF16]
 #define B16_BLOCK     2048    // .bare v2: 32x32 lossless FP16 SoA tile (8 x 256B fp16 [c4][r][k])         [16.0 bpw: F16/BF16/F32]
 #define BP4_BLOCK     576     // .bare v2: 32x32 3-plane split-bitplane 4-bit tile (H2:320B + M1:128B + L1:128B) [4.50 bpw]
 #define VQ2_BLOCK     320     // .bare v2: 32x32 2D Gaussian 16-centroid VQ LUT tile (64B f16 sc + 256B u4 pairs) [2.50 bpw]
 #define VQ3_BLOCK     448     // .bare v2: 32x32 2D Gaussian 64-centroid VQ LUT tile (64B f16 sc + 384B u6 pairs) [3.50 bpw]
+#define B4S_BLOCK     2112    // .bare v3: 32x128 pre-signed 4-bit superblock tile (64B f16 sc + 2048B s4) [4.125 bpw]
+#define B4AS_BLOCK    2176    // .bare v3: 32x128 affine 4-bit superblock tile (64B sc + 64B mn + 2048B u4) [4.250 bpw]
+#define VQ2S_BLOCK    1088    // .bare v3: 32x128 Hadamard 16-centroid 2D VQ superblock (64B sc + 1024B) [2.125 bpw]
+#define VQ3S_BLOCK    1600    // .bare v3: 32x128 Hadamard 64-centroid 2D VQ superblock (64B sc + 1536B) [3.125 bpw]
 #define COUNTER_SIZE  128     // one work counter per stage, each on its own cache line
 #define STAGES_PER_LAYER 28   // upper bound on the counters one layer consumes
 
@@ -82,6 +100,7 @@
 #define E_GEN0        600     // E_GEN when the pass began, which identifies it
 #define E_TIMES       608     // average duration of a single token without helpers, then with them
 #define E_TURNS       624     // single tokens so far
+#define HELPER_TRIALS 10      // two passes to warm up, four pairs with and without helpers
 
 // what bare_forward leaves in logits
 #define WANT_NONE     0
@@ -102,6 +121,10 @@
 #define E_OUT_TYPE    792     // ggml type of output
 #define E_FIX         800     // what the output screen loses
 #define E_AMX_FP      808     // universal zero-copy AMX/SME FP/GEMM workspace (amx_blas.S), or NULL
+#define E_FEW         816     // engines that only differ in the activations: those of token 1, 2, ... of a few, or NULL (see rows_few)
+#define E_BRIEF       824     // the next pass says nothing about how long a single token takes
+#define E_WAITED      832     // ticks that passes have waited for the disk since the start: no measure of the processor
+#define FEW_TOKENS           2       // so many tokens are computed as if each were alone, with the kernels for one
 #define AF_BACKEND    40      // offset in amx_fp_ctx: 0 = Apple AMX (M2/M3), 1 = ARMv9 SME (M4/M5)
 #define SCREEN_COLS   16      // columns of the output matrix that the screen puts back exactly
 #define FIX_COLS      0       // struct screen_fix
@@ -154,7 +177,7 @@ typedef struct screen_fix {
     float scale;               // the scores of this pass are logits times this
 } screen_fix;
 
-typedef struct {
+typedef struct engine {
     int64_t n_layer, n_embd, n_head, n_kv, n_ff, n_vocab, n_ctx, n_threads;
     const uint8_t *embd;       // Q8_0 rows, mmapped
     const float *out_norm;
@@ -198,6 +221,9 @@ typedef struct {
     int64_t embd_type, out_type;
     struct screen_fix *fix;
     void *amx_fp;
+    struct engine *few;
+    int64_t brief;
+    uint64_t waited;
     int64_t ahead __attribute__((aligned(128)));
     const void *ahead_of;
     int64_t stages;            // counters of one pass
@@ -237,7 +263,7 @@ SAME(engine, y, E_Y); SAME(engine, logits, E_LOGITS); SAME(engine, width, E_WIDT
 SAME(engine, want, E_WANT); SAME(engine, arrived, E_ARRIVED); SAME(engine, gen, E_GEN); SAME(engine, gen_wait, E_GEN_WAIT);
 SAME(engine, layers4, E_LAYERS4); SAME(engine, bias, E_BIAS); SAME(engine, thresh, E_THRESH);
 SAME(engine, amx_layers, E_AMX_LAYERS); SAME(engine, amx_tiles, E_AMX_TILES); SAME(engine, pass, E_PASS); SAME(engine, closed, E_CLOSED); SAME(engine, busy, E_BUSY); SAME(engine, busy_wait, E_BUSY_WAIT); SAME(engine, turns, E_TURNS); SAME(engine, layers_r4, E_LAYERS_R4); SAME(engine, gen0, E_GEN0);
-SAME(engine, arch, E_ARCH); SAME(engine, rows4, E_ROWS4); SAME(engine, embd_type, E_EMBD_TYPE); SAME(engine, out_type, E_OUT_TYPE); SAME(engine, ahead, E_AHEAD); SAME(engine, ahead_of, E_AHEAD_OF); SAME(engine, stages, E_STAGES); SAME(engine, fix, E_FIX); SAME(engine, amx_fp, E_AMX_FP);
+SAME(engine, arch, E_ARCH); SAME(engine, rows4, E_ROWS4); SAME(engine, embd_type, E_EMBD_TYPE); SAME(engine, out_type, E_OUT_TYPE); SAME(engine, ahead, E_AHEAD); SAME(engine, ahead_of, E_AHEAD_OF); SAME(engine, stages, E_STAGES); SAME(engine, fix, E_FIX); SAME(engine, amx_fp, E_AMX_FP); SAME(engine, few, E_FEW); SAME(engine, brief, E_BRIEF); SAME(engine, waited, E_WAITED);
 SAME(screen_fix, loss, FIX_LOSS); SAME(screen_fix, at, FIX_AT); SAME(screen_fix, y, FIX_Y); SAME(screen_fix, margin, FIX_MARGIN); SAME(screen_fix, rank, FIX_RANK); SAME(screen_fix, scale, FIX_SCALE);
 SAME(tokenizer, merges, T_MERGES); SAME(tokenizer, vocab_mask, T_VOCAB_MASK); SAME(tokenizer, pairs, T_PAIRS);
 SAME(tokenizer, byte_token, T_BYTES); SAME(tokenizer, eos, T_EOS); SAME(tokenizer, marks, T_MARKS); SAME(tokenizer, bos, T_BOS); SAME(tokenizer, whole, T_WHOLE);
@@ -344,13 +370,16 @@ struct amx_fa_args {
     float        *out;      // &OUT[t0][q_head * head_dim]
     int64_t q_stride_bytes; // n_head * head_dim * 2
     int64_t o_stride_bytes; // E_WIDTH * 4
-    int64_t head_dim;       // multiple of 32, <= 512
+    int64_t head_dim;       // multiple of 32, <= 768
     int64_t br;             // query tokens in tile (1..32)
     int64_t pos0;           // absolute position of token 0 in tile
     int64_t window;         // sliding window size (>= 1)
     int64_t ring;           // KV ring capacity (>= 1)
     float   scale;          // attention scale
     float   cap;            // logit softcap (0.0 = disabled)
+    float   sink;           // attention sink logit (used when has_sink != 0)
+    int32_t has_sink;       // 1 = initialize m=sink, l=1.0 (virtual zero-value key)
+    int64_t heads;          // query heads on these k and v, each after the last in q and out; 0 = 1. heads * head_dim <= 512, or 2 heads of up to 576
 };
 void k_amx_flash_attn_prefill(const struct amx_fa_args *args, int64_t use_sme);
 int64_t sme_available(void);
@@ -369,6 +398,10 @@ void k_r4_dot1(const uint8_t *w, const int8_t *hi, const float *scales, size_t n
 void k_mm_2x8(const uint8_t *w, size_t rb, const uint8_t *pack, size_t nb, float *out, size_t stride_bytes);
 void k_quant_row(const float *src, size_t nb, int8_t *qs, float *scales);
 void k_quant_wide(const float *src, size_t nb, int8_t *hi, float *scales, int8_t *lo);
+void k_quant_rotated(const float *src, size_t nb, int8_t *hi, float *scales);       // of the Walsh-Hadamard transform of every 32 values
+extern int32_t bare_rotated;                                                        // a matrix of these types was loaded
+void k_quant_wide_sums(const float *src, size_t nb, int8_t *hi, float *scales, int8_t *lo, float *act_sum, int32_t *sum16);
+void k_quant_q8_sums(const float *src, size_t nb, int8_t *hi, float *scales, float *act_sum, int32_t *sum16);
 void k_quant_pack(const float *src, size_t nb, uint8_t *codes, float *scales);
 void k_dequant_row(const uint8_t *w, size_t nb, float *dst);
 void k_rmsnorm(float *dst, const float *src, const float *w, size_t n);
@@ -416,24 +449,32 @@ void k_q4_mm_2x8(const uint8_t *w, size_t rb, const uint8_t *pack, size_t nb, fl
 void k_q4_mm_2x8_q8(const uint8_t *w, size_t rb, const uint8_t *pack, size_t nb, float *out, size_t stride_bytes);
 void k_q4_mm_4x8_q8(const uint8_t *w, size_t rb, const uint8_t *pack, size_t nb, float *out, size_t stride_bytes);
 void k_q4_1_dot_4x1_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb, float *out);
+void k_q4_1_dot_4x1_q8_pre(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb, float *out, const float *act_sum);
 void k_q4_1_mm_2x8_q8(const uint8_t *w, size_t rb, const uint8_t *pack, size_t nb, float *out, size_t stride_bytes);
 void k_q5_k_dot_4x1_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb256, float *out);
 void k_q5_k_dot_rows_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb256, float *out, size_t nrows);
+void k_q5_k_dot_rows_q8_pre(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb256, float *out, size_t nrows, const float *act_sum);
 void k_q5_k_mm_2x8_q8(const uint8_t *w, size_t rb, const uint8_t *pack, size_t nb256, float *out, size_t stride_bytes);
 void k_q4_k_dot_4x1_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb256, float *out);
 void k_q4_k_dot_rows_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb256, float *out, size_t nrows);
+void k_q4_k_dot_rows_q8_pre(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb256, float *out, size_t nrows, const float *act_sum);
 void k_q4_k_mm_2x8_q8(const uint8_t *w, size_t rb, const uint8_t *pack, size_t nb256, float *out, size_t stride_bytes);
 void k_q6_k_dot_4x1_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb256, float *out);
 void k_q6_k_dot_rows_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb256, float *out, size_t nrows);
+void k_q6_k_dot_rows_q8_pre(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb256, float *out, size_t nrows, const int32_t *sum16);
 void k_q6_k_dot_4x1(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb256, float *out, const int8_t *lo);
 void k_q2_k_dot_rows_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb256, float *out, size_t nrows);
+void k_q2_k_dot_rows_q8_pre(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb256, float *out, size_t nrows, const int32_t *sum16);
 void k_q3_k_dot_rows_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb256, float *out, size_t nrows);
+void k_q3_k_dot_rows_q8_pre(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb256, float *out, size_t nrows, const int32_t *sum16);
 void k_q5_0_dot_rows_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb, float *out, size_t nrows);
+void k_q5_0_dot_rows_q8_pre(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb, float *out, size_t nrows, const float *act_sum);
 void k_q5_1_dot_rows_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb, float *out, size_t nrows);
+void k_q5_1_dot_rows_q8_pre(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb, float *out, size_t nrows, const float *act_sum);
 void k_iq4_nl_dot_4x1_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb32, float *out);
 void k_iq4_xs_dot_4x1_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb256, float *out);
-void k_iq3_xxs_dot_4x1_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb256, float *out);
-void k_iq3_s_dot_4x1_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb256, float *out);
+void k_iq3_xxs_dot_rows_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb, float *out, size_t rows);
+void k_iq3_s_dot_rows_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb, float *out, size_t rows);
 void k_iq2_xxs_dot_rows_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb, float *out, size_t rows);
 void k_iq2_xs_dot_rows_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb, float *out, size_t rows);
 void k_iq2_s_dot_rows_q8(const uint8_t *w, size_t rb, const int8_t *hi, const float *scales, size_t nb, float *out, size_t rows);
@@ -450,6 +491,8 @@ void screen_prepare(engine *e, const float *x, float scale);
 void k_screen_fix(float *scores, const __fp16 *cols, const __fp16 *y, float scale);     // 64 scores
 float k_quant_flat(const float *src, size_t n, int8_t *codes);
 void k_w2_dot16(const uint8_t *w, size_t n, const int8_t *codes, float bias, float *out);
+// Shared W2 weights, two independent inputs. rows is a multiple of 16.
+void k_w2_pair(const uint8_t *w, size_t n, const int8_t *x, const int8_t *y, float bias_x, float bias_y, float *out_x, float *out_y, size_t rows);
 float k_max64(const float *x);
 float k_threshold(const float *x, size_t n, size_t k);
 
@@ -486,6 +529,12 @@ void k_b5_dot_32x1(const uint8_t *w, const int8_t *hi, const float *scales, size
 void k_b6_dot_32x1(const uint8_t *w, const int8_t *hi, const float *scales, size_t nb, float *out, size_t nrows);
 void k_b16_dot_32x1(const uint8_t *w, const int8_t *hi, const float *scales, size_t nb, float *out, const int8_t *lo, size_t nrows);
 
+// b12.c
+void k_b12_pack_row(const float *frow, int64_t nb, int r, uint8_t *tile);
+void k_b12_unpack_row(const uint8_t *tile, int64_t nb, int r, float *out);
+void k_b12_dot_32x1(const uint8_t *w, const int8_t *hi, const float *scales, size_t nb, float *out, const int8_t *lo, size_t nrows);
+void k_b12_mm_32x8(const uint8_t *w, const uint8_t *pack, size_t nb, float *out, size_t stride_bytes, size_t nrows);
+void k_b12_unpack_f16(const uint8_t *tile, size_t rem_rows, size_t kc, __fp16 *dst);
 void k_b8_mm_32x8(const uint8_t *w, const uint8_t *pack, size_t nb, float *out, size_t stride_bytes, size_t nrows);
 void k_b4_mm_32x8(const uint8_t *w, const uint8_t *pack, size_t nb, float *out, size_t stride_bytes, size_t nrows);
 void k_b4a_mm_32x8(const uint8_t *w, const uint8_t *pack, size_t nb, float *out, size_t stride_bytes, size_t nrows);
@@ -519,6 +568,21 @@ void     k_vq2_pack_row(const float *frow, int64_t nb, int r, uint8_t *tile);
 void     k_vq3_dot_32x1(const uint8_t *w, const int8_t *hi, const float *scales, size_t nb, float *out, size_t nrows);
 void     k_vq3_mm_32x8(const uint8_t *w, const uint8_t *pack, size_t nb, float *out, size_t stride_bytes, size_t nrows);
 void     k_vq3_pack_row(const float *frow, int64_t nb, int r, uint8_t *tile);
+// .bare v3 32x128 superblock tiles (B4S pre-signed, B4AS affine, VQ2S/VQ3S Hadamard-rotated 2D Gaussian VQ)
+void     k_b4s_pack_row(const float *frow, int64_t nb32, int r, uint8_t *tile);
+void     k_b4s_dot_32x1(const uint8_t *w, const int8_t *hi, const float *scales, size_t nb32, float *out, size_t nrows);
+void     k_b4s_mm_32x8(const uint8_t *w, const uint8_t *pack, size_t nb32, float *out, size_t stride_bytes, size_t nrows);
+void     k_b4as_pack_row(const float *frow, int64_t nb32, int r, uint8_t *tile);
+void     k_b4as_dot_32x1(const uint8_t *w, const int8_t *hi, const float *scales, size_t nb32, float *out, size_t nrows);
+void     k_b4as_dot_32x1_pre(const uint8_t *w, const int8_t *hi, const float *scales, size_t nb32, float *out, size_t nrows, const float *act_sum);
+void     k_b4as_mm_32x8(const uint8_t *w, const uint8_t *pack, size_t nb32, float *out, size_t stride_bytes, size_t nrows);
+void     k_vq2s_pack_row(const float *frow, int64_t nb32, int r, uint8_t *tile);
+void     k_vq2s_dot_32x1(const uint8_t *w, const int8_t *hi, const float *scales, size_t nb32, float *out, size_t nrows);       // hi, scales: k_quant_rotated
+void     k_vq2s_mm_32x8(const uint8_t *w, const uint8_t *rotated, size_t nb32, float *out, size_t stride_bytes, size_t nrows);   // [8][nb32 * ROTATED_BLOCK]
+void     k_vq3s_pack_row(const float *frow, int64_t nb32, int r, uint8_t *tile);
+void     k_vq3s_dot_32x1(const uint8_t *w, const int8_t *hi, const float *scales, size_t nb32, float *out, size_t nrows);
+void     k_vq3s_mm_32x8(const uint8_t *w, const uint8_t *rotated, size_t nb32, float *out, size_t stride_bytes, size_t nrows);
+void     k_bare_unpack_f16(int64_t type, const uint8_t *tile, size_t rem_rows, size_t kc, __fp16 *dst);
 void     k_wht32(float *x, size_t n);
 void     k_sha256_hw(const uint8_t *data, size_t len, uint8_t out[32]);
 void     k_sha512_hw(const uint8_t *data, size_t len, uint8_t out[64]);

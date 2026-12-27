@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Universal comparison of BareInference vs llama.cpp on ANY GGUF model (Qwen3, Qwen3.5, Gemma 4, Llama, ...):
 // token ids (texts + random fuzz + detokenize), then CPU & Metal logits, shortlist, and AGX3 machine code.
 #include "model.h"

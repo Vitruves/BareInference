@@ -1,8 +1,10 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // RWKV-7: no attention. Each head has a matrix S of 64 x 64: S = S w + v k' + (S a) b', out = S r, with w the decays of its columns;
 // the other parts of a layer are mixes of the normalized input with that of the token before.
-#include "arch.h"
-#include "vexp.h"
-#include <math.h>
+#include "state.h"
 
 typedef struct {
     const float *n1, *n1b, *n2, *n2b, *lerp, *lerp_ff, *w0, *a0, *v0, *kk, *ka, *rk, *ln, *lnb;
@@ -85,7 +87,7 @@ static void mix_job(actx *c, int64_t t, void *p) {                      // all m
     for (int m = 0; m < (g->second ? 1 : 6); m++) {
         const float *f = g->second ? g->l->lerp_ff : g->l->lerp + m * w;
         float *y = d->mix[m] + t * w;
-        for (int64_t i = 0; i < w; i++) y[i] = (last[i] - x[i]) * f[i] + x[i];
+        k_lerp(y, last, x, f, (size_t)w);
     }
 }
 static void keep_job(actx *c, int64_t t, void *p) {                     // the first mix is made: its row can go
@@ -97,40 +99,18 @@ static void keep_job(actx *c, int64_t t, void *p) {                     // the f
 }
 static void act_job(actx *c, int64_t t, void *p) { const rarg *g = p; (void)c; if (g->act >= 0) a_act(g->act, g->x + t * A_STRIDE(g->n), (size_t)g->n); }
 
-// S = S w + v k' - (S a) b', y = S r. 8 rows of S go through all tokens; the products S a of a token are taken while the token before
-// it writes S, so that each token loads and stores S once
-typedef struct { float *s, *y; const float *w, *k, *v, *r, *a, *b; int64_t S, stride; } state;        // a and b: [n][S], the others [n][stride]
-#define SUMS(x) vpaddq_f32(vpaddq_f32((x)[0], (x)[1]), vpaddq_f32((x)[2], (x)[3]))
-static inline __attribute__((always_inline)) void state_token(const state *g, int64_t i, int64_t t, int next, float32x4_t *sa) {
-    int64_t S = g->S, o = t * g->stride;
-    const float *w = g->w + o, *k = g->k + o, *r = g->r + o, *b = g->b + t * S, *a = g->a + (t + 1) * S;
-    float32x4_t v[2] = {vld1q_f32(g->v + o + i), vld1q_f32(g->v + o + i + 4)}, q[8], n[8];
-    for (int l = 0; l < 8; l++) q[l] = n[l] = vdupq_n_f32(0);
-    for (int64_t j = 0; j < S; j += 4) {
-        float32x4_t wj = vld1q_f32(w + j), kj = vld1q_f32(k + j), bj = vld1q_f32(b + j), rj = vld1q_f32(r + j), aj;
-        if (next) aj = vld1q_f32(a + j);
-        #define ROW(l) { \
-            float *p = g->s + (i + l) * S + j; \
-            float32x4_t x = vfmsq_laneq_f32(vfmaq_laneq_f32(vmulq_f32(vld1q_f32(p), wj), kj, v[l / 4], l & 3), bj, sa[l / 4], l & 3); \
-            vst1q_f32(p, x); \
-            q[l] = vfmaq_f32(q[l], x, rj); \
-            if (next) n[l] = vfmaq_f32(n[l], x, aj); }
-        ROW(0) ROW(1) ROW(2) ROW(3) ROW(4) ROW(5) ROW(6) ROW(7)
-        #undef ROW
-    }
-    vst1q_f32(g->y + o + i, SUMS(q)); vst1q_f32(g->y + o + i + 4, SUMS(q + 4));
-    if (next) { sa[0] = SUMS(n); sa[1] = SUMS(n + 4); }
+// S = S w + v k' - (S a) b', y = S r
+void k_rwkv_run(const rwkv_state *g, int64_t n);                          // recur.S
+void k_rwkv(const rwkv_state *g, int64_t n) {
+    if (n >= 24 && g->S >= 32 && k_state_unit(g->S, g->S, n)) { k_rwkv_many(g, n); return; }
+    k_rwkv_run(g, n);
 }
-static void state_run(const state *g, int64_t n) {
-    for (int64_t i = 0; i < g->S; i += 8) {
-        float32x4_t sa[2], x[8];
-        for (int l = 0; l < 8; l++) x[l] = vdupq_n_f32(0);
-        for (int64_t j = 0; j < g->S; j += 4) for (int l = 0; l < 8; l++) x[l] = vfmaq_f32(x[l], vld1q_f32(g->s + (i + l) * g->S + j), vld1q_f32(g->a + j));
-        sa[0] = SUMS(x); sa[1] = SUMS(x + 4);
-        for (int64_t t = 0; t < n - 1; t++) state_token(g, i, t, 1, sa);
-        state_token(g, i, n - 1, 0, sa);
-    }
-}
+// gates.S, n a multiple of 4
+void k_rwkv_gates(float *w, const float *w0, float *a, const float *a0, size_t n);         // w = exp(-exp(-0.5) sigmoid(w + w0)), a = sigmoid(a + a0)
+void k_rwkv_first(float *v, const float *first, const float *r, const float *r0, size_t n);                // v += (first - v) sigmoid(r + r0)
+float k_rwkv_keys(float *kn, float *b, float *k, const float *a, const float *r, const float *kk, const float *ka, const float *rk, size_t n);
+                                                                        // kn = k kk / |k kk|, b = kn a, k += (a - 1) k ka; the sum of k r rk
+void k_rwkv_end(float *y, const float *v, const float *g, size_t n, float rk);             // y = (y + rk v) g
 static void head_job(actx *c, int64_t h, void *p) {
     const layer *l = ((const rarg *)p)->l;
     const model_t *d = c->a->priv;
@@ -138,31 +118,18 @@ static void head_job(actx *c, int64_t h, void *p) {
     float *kn0 = c->scratch, *b0 = kn0 + c->n * S, rk[MAX_BATCH];
     for (int64_t t = 0; t < c->n; t++) {
         int64_t o = t * w + at;
-        float *r = d->r + o, *dec = d->w + o, *k = d->k + o, *v = d->v + o, *a = d->a + o, *kn = kn0 + t * S, *b = b0 + t * S, sum = 0;
-        rk[t] = 0;
-        for (int64_t i = 0; i < S; i += 4) {
-            float32x4_t e = vmulq_n_f32(v_sigmoid(vaddq_f32(vld1q_f32(dec + i), vld1q_f32(l->w0 + at + i))), -0.606531f);
-            vst1q_f32(dec + i, v_exp(e));
-            vst1q_f32(a + i, v_sigmoid(vaddq_f32(vld1q_f32(a + i), vld1q_f32(l->a0 + at + i))));
-            if (!l->v0) continue;
-            float32x4_t f = v_sigmoid(vaddq_f32(vld1q_f32(d->vr + o + i), vld1q_f32(l->v0 + at + i))), v1 = vld1q_f32(v + i);
-            vst1q_f32(v + i, vfmaq_f32(v1, vsubq_f32(vld1q_f32(d->first + o + i), v1), f));
-        }
-        if (!l->v0) memcpy(d->first + o, v, (size_t)S * 4);
-        for (int64_t i = 0; i < S; i++) { kn[i] = k[i] * l->kk[at + i]; sum += kn[i] * kn[i]; }
-        float n = 1.0f / fmaxf(sqrtf(sum), 1e-12f);
-        for (int64_t i = 0; i < S; i++) {
-            kn[i] *= n; b[i] = kn[i] * a[i];
-            k[i] += (a[i] - 1.0f) * k[i] * l->ka[at + i];
-            rk[t] += k[i] * r[i] * l->rk[at + i];
-        }
+        float *v = d->v + o, *a = d->a + o;
+        k_rwkv_gates(d->w + o, l->w0 + at, a, l->a0 + at, (size_t)S);
+        if (l->v0) k_rwkv_first(v, d->first + o, d->vr + o, l->v0 + at, (size_t)S);
+        else memcpy(d->first + o, v, (size_t)S * 4);
+        rk[t] = k_rwkv_keys(kn0 + t * S, b0 + t * S, d->k + o, a, d->r + o, l->kk + at, l->ka + at, l->rk + at, (size_t)S);
     }
-    state_run(&(state){l->s + at * S, d->out + at, d->w + at, d->k + at, d->v + at, d->r + at, kn0, b0, S, w}, c->n);
+    k_rwkv(&(rwkv_state){l->s + at * S, d->out + at, d->w + at, d->k + at, d->v + at, d->r + at, kn0, b0, S, w}, c->n);
     for (int64_t t = 0; t < c->n; t++) {
         int64_t o = t * w + at;
         float *y = d->out + o;
         k_layernorm(y, y, l->ln + at, l->lnb + at, (size_t)S, 64e-5f);
-        for (int64_t i = 0; i < S; i++) y[i] = (y[i] + d->v[o + i] * rk[t]) * d->g[o + i];
+        k_rwkv_end(y, d->v + o, d->g + o, (size_t)S, rk[t]);
     }
 }
 

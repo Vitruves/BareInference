@@ -1,3 +1,8 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
+// Parts of this file come from another project and keep their own terms: see THIRD_PARTY.md.
 // General categories of Unicode 15.1.0: where each range starts << 4 | its category. Made by tools/unicode.py.
 enum { U_LU, U_LL, U_LT, U_LM, U_LO, U_M, U_ND, U_N, U_P, U_S, U_Z, U_C };
 static const uint32_t unicode_ranges[3495] = {

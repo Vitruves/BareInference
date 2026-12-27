@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // The parts of the tokenizer that work on many merges: the table of all of them, built by every core,
 // and long runs of text. Those take the next merge from a heap, O(n log n) in all, where the search of
 // tokenizer.S through every pair is O(n^2): the same merges in the same order.

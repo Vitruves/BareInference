@@ -1,13 +1,20 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // bare conversational (alias: bare chat): interactive multi-turn terminal REPL
 // keeping the model resident in RAM/Metal with 100% incremental KV cache reuse across turns.
 #include "session.h"
 #include <errno.h>
+#include <histedit.h>
+#include <locale.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#include <xlocale.h>
 
 static volatile sig_atomic_t conv_sigint = 0;
 
@@ -48,8 +55,73 @@ static void print_repl_help(int color) {
             "  %s/stats%s            toggle detailed RAM/CPU/GPU stats per turn\n"
             "  %s/ctx%s              show context & KV cache usage\n"
             "  %s/exit%s             quit (or Ctrl-D)\n"
-            "%sTips: end a line with \\ or use \"\"\" for multi-line input; Ctrl-C stops a reply.%s\n",
+            "%sTips: end a line with \\ or use \"\"\" for multi-line input; Ctrl-C stops a reply.\n"
+            "      Up, down and Ctrl-R find what you wrote before.%s\n",
             b, r, b, r, b, r, b, r, b, r, b, r, b, r, b, r, b, r, d, r);
+}
+
+// The line editor of macOS: arrows, history (up, down, Ctrl-R), and what ~/.editrc sets. The history is not written to the disk.
+static EditLine *editor;
+static History *past;
+static locale_t words;                                      // letters of more than one byte. Only while a line is read: the rest of the program works on bytes
+static const char *ask_with;
+static int cancelled;
+
+static char *editor_prompt(EditLine *el) { (void)el; return (char *)(uintptr_t)ask_with; }
+static unsigned char editor_cancel(EditLine *el, int c) { (void)el; (void)c; cancelled = 1; return CC_EOF; }
+
+static void editor_open(void) {
+    HistEvent ev;
+    words = newlocale(LC_CTYPE_MASK, "", NULL);
+    if (words) uselocale(words);
+    editor = el_init("bare", stdin, stderr, stderr);
+    past = history_init();
+    if (editor && past) {
+        history(past, &ev, H_SETSIZE, 500);
+        history(past, &ev, H_SETUNIQUE, 1);
+        el_set(editor, EL_HIST, history, past);
+        el_set(editor, EL_PROMPT_ESC, editor_prompt, '\1');
+        el_set(editor, EL_EDITOR, "emacs");
+        el_set(editor, EL_ADDFN, "bare-cancel", "give up this line", editor_cancel);
+        el_set(editor, EL_BIND, "^R", "em-inc-search-prev", NULL);
+        el_source(editor, NULL);
+        el_set(editor, EL_SETTY, "-d", "intr=", NULL);      // Ctrl-C is a key while a line is edited, and a signal at other times
+        el_set(editor, EL_BIND, "^C", "bare-cancel", NULL);
+    } else if (editor) { el_end(editor); editor = NULL; }
+    uselocale(LC_GLOBAL_LOCALE);
+}
+
+static void editor_close(void) {
+    if (editor) el_end(editor);
+    if (past) history_end(past);
+    editor = NULL; past = NULL;
+}
+
+// As getline, with the prompt. -1: the end, or conv_sigint
+static ssize_t read_line(int interactive, int color, int first, char **line, size_t *cap) {
+    const char *prompt = first ? (color ? "\1\033[1;36m\1❯\1\033[0m\1 " : "> ") : (color ? "\1\033[2m\1…\1\033[0m\1 " : ".. ");
+    if (!interactive) return getline(line, cap, stdin);
+    if (!editor) {
+        for (const char *p = prompt; *p; p++) if (*p != '\1') fputc(*p, stderr);
+        fflush(stderr);
+        return getline(line, cap, stdin);
+    }
+    int n = 0;
+    ask_with = prompt; cancelled = 0;
+    if (words) uselocale(words);
+    const char *got = el_gets(editor, &n);
+    if (cancelled) { el_reset(editor); got = NULL; conv_sigint = 1; }
+    else if (got && n > 1) { HistEvent ev; history(past, &ev, H_ENTER, got); }
+    uselocale(LC_GLOBAL_LOCALE);
+    if (!got || n <= 0) return -1;
+    size_t len = strlen(got);
+    if (len + 1 > *cap) {
+        *cap = len + 256;
+        *line = realloc(*line, *cap);
+        if (!*line) bare_fail("out of memory", 0, 0);
+    }
+    memcpy(*line, got, len + 1);
+    return (ssize_t)len;
 }
 
 // Read one user message (supports trailing '\' continuation and """ multi-line blocks).
@@ -66,13 +138,9 @@ static char *read_user_input(int interactive, int color, int *aborted) {
     int block_mode = 0;
 
     for (int first = 1; ; first = 0) {
-        if (interactive) {
-            if (first) fputs(color ? "\033[1;36m❯\033[0m " : "> ", stderr);
-            else       fputs(color ? "\033[2m…\033[0m " : ".. ", stderr);
-            fflush(stderr);
-        }
         conv_sigint = 0;
-        ssize_t r = getline(&line, &lcap, stdin);
+        errno = 0;
+        ssize_t r = read_line(interactive, color, first, &line, &lcap);
         if (r < 0) {
             if (conv_sigint || errno == EINTR) {
                 clearerr(stdin);
@@ -157,6 +225,8 @@ int cmd_conversational(int n_args, char **arg) {
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;
     sigaction(SIGINT, &sa, NULL);
+    const char *term = getenv("TERM");
+    if (interactive && isatty(STDERR_FILENO) && term && strcmp(term, "dumb")) editor_open();
 
     int32_t *conv_tokens = malloc((size_t)(sess.n_ctx + 64) * sizeof *conv_tokens);
     int32_t *gen_buf = malloc((size_t)(sess.n_ctx + 64) * sizeof *gen_buf);
@@ -166,7 +236,7 @@ int cmd_conversational(int n_args, char **arg) {
 
     char *sys_prompt = opt.system ? strdup(opt.system) : NULL;
     int think = opt.think;
-    int show_stats = opt.stats || opt.verbose >= 2;
+    int show_stats = opt.verbose >= 2;
     int64_t max_tokens = opt.tokens;
     sampling how = bare_session_default_sampling(&sess, think);
 
@@ -262,12 +332,12 @@ int cmd_conversational(int n_args, char **arg) {
             continue;
         }
 
+        double t_tok0 = cli_now();
         if (conv_len == 0) {
             if (opt.raw) {
                 if (sess.m->add_bos && sess.t.bos > 0) conv_tokens[added++] = sess.t.bos;
-                if ((int64_t)ulen + 16 < room)
-                    added += tokenize(&sess.t, input, ulen, conv_tokens + added);
-                else added = -1;
+                int64_t k = model_tokenize_fit(&sess.t, input, ulen, conv_tokens + added, room - added);
+                added = k < 0 ? -1 : added + k;
             } else {
                 chat_message msgs[2];
                 int64_t nm = 0;
@@ -278,16 +348,17 @@ int cmd_conversational(int n_args, char **arg) {
             }
         } else {
             if (opt.raw) {
-                if ((int64_t)ulen + 16 < room) {
-                    added += tokenize(&sess.t, "\n", 1, conv_tokens + conv_len);
-                    added += tokenize(&sess.t, input, ulen, conv_tokens + conv_len + added);
-                } else added = -1;
+                added = tokenize(&sess.t, "\n", 1, conv_tokens + conv_len);
+                int64_t k = model_tokenize_fit(&sess.t, input, ulen, conv_tokens + conv_len + added, room - added);
+                added = k < 0 ? -1 : added + k;
             } else {
                 added = model_chat_next_turn(sess.m, &sess.t, input, ulen, think, conv_tokens + conv_len, room);
             }
         }
+        double t_tok = cli_now() - t_tok0;
         free(input);
 
+        if (added == CHAT_REFUSED) { bare_warn("%s", model_chat_error); continue; }
         if (added < 0 || conv_len + added >= sess.n_ctx - 1) {
             bare_warn("message exceeds remaining context (%lld/%lld tokens) — run /clear to reset",
                       conv_len, sess.n_ctx);
@@ -340,23 +411,28 @@ int cmd_conversational(int n_args, char **arg) {
         double pre_tps = res.prefill_s > 0.0 ? (double)new_tok / res.prefill_s : 0.0;
         double dec_tps = (res.generated_tokens > 1 && res.decode_s > 0.0)
                          ? (double)(res.generated_tokens - 1) / res.decode_s : 0.0;
-        if (interactive || show_stats) {
+        double ttft_s = t_tok + res.ttft_s;
+        int show_ttft = opt.verbose >= 1 || show_stats;
+        if (interactive || show_ttft) {
+            char ttft_buf[32] = "";
+            if (show_ttft) snprintf(ttft_buf, sizeof ttft_buf, " | TTFT %.0f ms", ttft_s * 1e3);
             if (res.cache_hit_tokens > 0)
-                fprintf(stderr, "%s[turn %d | +%lld prompt (%lld cached), %.0f tok/s | gen %lld tok, %.1f tok/s | ctx %lld/%lld%s]%s\n",
-                        d, turn, new_tok, res.cache_hit_tokens, pre_tps, res.generated_tokens, dec_tps,
+                fprintf(stderr, "%s[turn %d | +%lld prompt (%lld cached), %.0f tok/s%s | gen %lld tok, %.1f tok/s | ctx %lld/%lld%s]%s\n",
+                        d, turn, new_tok, res.cache_hit_tokens, pre_tps, ttft_buf, res.generated_tokens, dec_tps,
                         conv_len, sess.n_ctx, !strcmp(res.finish_reason, "abort") ? " · stopped" : "", r);
             else
-                fprintf(stderr, "%s[turn %d | prompt %lld tok, %.0f tok/s | gen %lld tok, %.1f tok/s | ctx %lld/%lld%s]%s\n",
-                        d, turn, res.prompt_tokens, pre_tps, res.generated_tokens, dec_tps,
+                fprintf(stderr, "%s[turn %d | prompt %lld tok, %.0f tok/s%s | gen %lld tok, %.1f tok/s | ctx %lld/%lld%s]%s\n",
+                        d, turn, res.prompt_tokens, pre_tps, ttft_buf, res.generated_tokens, dec_tps,
                         conv_len, sess.n_ctx, !strcmp(res.finish_reason, "abort") ? " · stopped" : "", r);
         }
         if (show_stats) {
-            double wall = res.decode_s > 0.0 ? res.decode_s : res.prefill_s;
+            double wall = (res.prefill_s + res.decode_s) > 0.0 ? (res.prefill_s + res.decode_s) : res.prefill_s;
             bare_session_print_stats(&sess, wall, cpu_s, gpu_s, res.generated_tokens, conv_len / 2, sess.sc != NULL);
         }
         if (interactive) fputc('\n', stderr);
     }
 
+    editor_close();
     free(sys_prompt);
     free(conv_tokens);
     free(gen_buf);

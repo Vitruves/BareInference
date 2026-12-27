@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Compact weight formats derived from the Q8_0 file at load time, and their decode kernels.
 // Generation reads every weight once per token, so its speed is memory bandwidth / bytes read.
 //
@@ -7,7 +11,6 @@
 // W2, 2 bits: groups of 16 rows; 16 float scales, then 16 bytes per 4 columns: byte 4r+c holds
 //   rows r, r+4, r+8, r+12 in bits 0-1, 2-3, 4-5, 6-7. Only used to shortlist output tokens.
 #include "asm.h"
-#include "iq3.h"
 .text
 
 // ---------------------------------------------------------------- W4
@@ -365,7 +368,8 @@ FUNC k_q4_dot_4x1
     ret
 
 // k_q4_dot_4x1_q8(w, rb, hi, scales, nb, out): 4 rows x 1 vector, 1-pass 8-bit sdot (matching Q4_0 x Q8_0).
-// Contiguous 1-row streaming with prfm pldl1strm saturates M3 LPDDR5 (~85 GB/s across P+E cores).
+// Load activation scales once. Dense rows do not need a SIMD-to-scalar
+// reduction and branch on every four blocks.
 FUNC k_q4_dot_4x1_q8
     movi    v30.16b, #0x88
     movi    v31.16b, #0xf0
@@ -379,7 +383,8 @@ FUNC k_q4_dot_4x1_q8
     movi    v0.4s, #0
     cmp     x9, #4
     b.lo    3f
-2:  prfm    pldl1strm, [x0, #512]
+2:  ldr     q29, [x8], #16                   // act scales[0..3]
+    prfm    pldl1strm, [x0, #512]
     ldr     h4, [x0]                        // 4 blocks of 18 bytes
     ldr     h5, [x0, #18]
     ldr     h6, [x0, #36]
@@ -393,8 +398,7 @@ FUNC k_q4_dot_4x1_q8
     zip1    v6.4h, v6.4h, v7.4h
     zip1    v4.2s, v4.2s, v6.2s
     fcvtl   v4.4s, v4.4h
-    ldr     q5, [x8], #16
-    fmul    v4.4s, v4.4s, v5.4s
+    fmul    v4.4s, v4.4s, v29.4s
     NIBBLES v16, v17
     NIBBLES v18, v19
     NIBBLES v20, v21
@@ -690,6 +694,12 @@ Lsums\@:
     b.ne    Lsums\@
 .endm
 
+// k_q4_1_dot_4x1_q8_pre(w, rb, hi, scales, nb, out, act_sum): 4 rows x 1 vector using precomputed act_sum!
+FUNC k_q4_1_dot_4x1_q8_pre
+    mov     x13, x6                         // precomputed act_sum
+    mov     x12, #0                         // no stack frame to pop
+    b       q4_1_dot_body
+
 // k_q4_1_dot_4x1_q8(w, rb, hi, scales, nb, out): 4 rows x 1 vector, contiguous streaming + prfm
 FUNC k_q4_1_dot_4x1_q8
     add     x12, x4, #3
@@ -697,11 +707,12 @@ FUNC k_q4_1_dot_4x1_q8
     lsl     x12, x12, #2                    // a float per block, whole vectors
     sub     sp, sp, x12
     mov     x10, sp
+    mov     x13, sp
     lsr     x9, x4, #2
     cbz     x9, 7f
     ACT_SUMS x9
 7:  ands    x9, x4, #3                      // the last blocks one by one
-    b.eq    9f
+    b.eq    q4_1_dot_body
     movi    v29.16b, #1
     sub     x7, x4, x9
     add     x8, x3, x7, lsl #2
@@ -717,7 +728,8 @@ FUNC k_q4_1_dot_4x1_q8
     str     s20, [x10], #4
     subs    x9, x9, #1
     b.ne    8b
-9:  movi    v30.16b, #15                    // low-nibble mask
+q4_1_dot_body:
+    movi    v30.16b, #15                    // low-nibble mask
     mov     x11, x0
     mov     w6, #4
 1:  mov     x0, x11
@@ -725,7 +737,7 @@ FUNC k_q4_1_dot_4x1_q8
     mov     x7, x2
     mov     x8, x3
     mov     x9, x4
-    mov     x10, sp
+    mov     x10, x13
     movi    v0.4s, #0
     cmp     x9, #4
     b.lo    3f
@@ -924,7 +936,6 @@ FUNC k_q4_1_mm_2x8_q8
     fmul    \mnHi\().4s, \mnHi\().4s, v4.s[1]
 .endm
 
-// k_q5_k_dot_4x1_q8 and k_q4_k_dot_4x1_q8 live in src/cpu/simd.c (pure NEON + FP16 + SHA3 BCAX + ldnp).
 
 // Shared helper to load scales/mins of sub-block x6 (0..7) from stack into v13=[sc0,sc0,sc1,sc1], v12=[-mn0,-mn0,-mn1,-mn1]
 // Stack layout: [sp+0..31]=sc0[8], [sp+32..63]=sc1[8], [sp+64..95]=mn0[8] (negated), [sp+96..127]=mn1[8] (negated).
@@ -1119,7 +1130,6 @@ q_mxfp4_lut:
     .byte 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
 .text
 
-// k_q6_k_dot_4x1_q8 and k_q6_k_dot_4x1 live in src/cpu/simd.c (SHA3 BCAX + amortized sx32 + ldnp).
 
 // k_iq4_nl_dot_4x1_q8(w, rb, hi, scales, nb32, out): 4 rows x 1 vector, tbl + sdot
 // IQ4_NL block (18 bytes, 32 vals): {f16 d, u8 qs[16]}
@@ -1270,55 +1280,6 @@ FUNC k_iq4_xs_dot_4x1_q8
     b.ne    1b
     ret
 
-// k_iq3_xxs_dot_4x1_q8 and k_iq3_s_dot_4x1_q8(w, rb, hi, scales, nb256, out): 4 rows x 1 vector, grid + sdot, see iq3.h
-.macro IQ3_DOT name, kind, bytes
-FUNC \name
-    SAVE_D8_D15
-    IQ3_CONST \kind
-    mov     x11, x0
-    mov     w12, #4
-1:  mov     x0, x11
-    add     x11, x11, x1
-    mov     x7, x2
-    mov     x8, x3
-    mov     x6, x4                          // nb256
-    movi    v0.4s, #0
-2:  prfm    pldl1strm, [x0, #512]
-    IQ3_HEAD \kind
-    mov     w17, #2                         // 2 groups of 4 sub-blocks (128 vals each)
-3:  IQ3_32  \kind, 16, 17
-    IQ3_32  \kind, 18, 19
-    IQ3_32  \kind, 20, 21
-    IQ3_32  \kind, 22, 23
-    ldr     q4, [x8], #16                   // act_s[0..3]
-    fmul    v4.4s, v4.4s, v10.4s
-    mov     v10.16b, v11.16b
-    movi    v24.4s, #0
-    movi    v25.4s, #0
-    movi    v26.4s, #0
-    movi    v27.4s, #0
-    Q4_HALF x7
-    addp    v24.4s, v24.4s, v25.4s
-    addp    v26.4s, v26.4s, v27.4s
-    addp    v24.4s, v24.4s, v26.4s
-    scvtf   v24.4s, v24.4s
-    fmla    v0.4s, v24.4s, v4.4s
-    subs    w17, w17, #1
-    b.ne    3b
-    add     x0, x0, #\bytes
-    subs    x6, x6, #1
-    b.ne    2b
-    faddp   v0.4s, v0.4s, v0.4s
-    faddp   s0, v0.2s
-    str     s0, [x5], #4
-    subs    w12, w12, #1
-    b.ne    1b
-    LOAD_D8_D15
-    ret
-.endm
-    IQ3_DOT k_iq3_xxs_dot_4x1_q8, XXS, 98
-    IQ3_DOT k_iq3_s_dot_4x1_q8, S, 110
-
 // k_mxfp4_dot_4x1_q8(w, rb, hi, scales, nb32, out): 4 rows x 1 vector, e8m0 + tbl + sdot
 // MXFP4 block (17 bytes, 32 vals): {u8 e, u8 qs[16]}
 // \e = 2^(e - 127), twice the scale of a block, from the bytes e: e in the place of the exponent, but 2^-127 for 0. The
@@ -1398,4 +1359,77 @@ FUNC k_mxfp4_dot_4x1_q8
 5:  str     s0, [x5], #4
     subs    w6, w6, #1
     b.ne    1b
+    ret
+
+// W2 shortlist for two tokens. Extract each set of four codes once. The
+// SDOT accumulators for the second input are independent of the first.
+// x0 weights, x1 columns, x2/x3 input codes, s0/s1 biases, x4/x5 outputs,
+// x6 rows (whole groups of 16). Scales and shifts match k_w2_dot16_nt.
+.macro W2_PAIR_STEP src, lane
+    and     v20.16b, \src\().16b, v28.16b
+    and     v21.16b, \src\().16b, v29.16b
+    and     v22.16b, \src\().16b, v30.16b
+    ushr    v23.16b, \src\().16b, #6
+    sdot    v0.4s, v20.16b, v16.4b[\lane]
+    sdot    v4.4s, v20.16b, v17.4b[\lane]
+    sdot    v1.4s, v21.16b, v16.4b[\lane]
+    sdot    v5.4s, v21.16b, v17.4b[\lane]
+    sdot    v2.4s, v22.16b, v16.4b[\lane]
+    sdot    v6.4s, v22.16b, v17.4b[\lane]
+    sdot    v3.4s, v23.16b, v16.4b[\lane]
+    sdot    v7.4s, v23.16b, v17.4b[\lane]
+.endm
+FUNC k_w2_pair
+    dup     v26.4s, v0.s[0]
+    dup     v27.4s, v1.s[0]
+    movi    v28.16b, #3
+    movi    v29.16b, #12
+    movi    v30.16b, #48
+1:  mov     x7, x0
+    add     x0, x0, #64
+    mov     x8, #0
+    .irp r, 0,1,2,3,4,5,6,7
+    movi    v\r\().4s, #0
+    .endr
+2:  ldr     q16, [x2, x8]
+    ldr     q17, [x3, x8]
+    ldnp    q18, q19, [x0]
+    ldnp    q24, q25, [x0, #32]
+    add     x8, x8, #16
+    add     x0, x0, #64
+    W2_PAIR_STEP v18, 0
+    W2_PAIR_STEP v19, 1
+    W2_PAIR_STEP v24, 2
+    W2_PAIR_STEP v25, 3
+    cmp     x8, x1
+    b.lo    2b
+    ldnp    q20, q21, [x7]
+    ldnp    q22, q23, [x7, #32]
+    scvtf   v0.4s, v0.4s
+    scvtf   v1.4s, v1.4s, #2
+    scvtf   v2.4s, v2.4s, #4
+    scvtf   v3.4s, v3.4s
+    scvtf   v4.4s, v4.4s
+    scvtf   v5.4s, v5.4s, #2
+    scvtf   v6.4s, v6.4s, #4
+    scvtf   v7.4s, v7.4s
+    .irp r, 0,1,2,3
+    fsub    v\r\().4s, v\r\().4s, v26.4s
+    .endr
+    .irp r, 4,5,6,7
+    fsub    v\r\().4s, v\r\().4s, v27.4s
+    .endr
+    .irp r, 0,1,2,3
+    fmul    v\r\().4s, v\r\().4s, v2\r\().4s
+    .endr
+    fmul    v4.4s, v4.4s, v20.4s
+    fmul    v5.4s, v5.4s, v21.4s
+    fmul    v6.4s, v6.4s, v22.4s
+    fmul    v7.4s, v7.4s, v23.4s
+    stp     q0, q1, [x4], #32
+    stp     q2, q3, [x4], #32
+    stp     q4, q5, [x5], #32
+    stp     q6, q7, [x5], #32
+    subs    x6, x6, #16
+    b.hi    1b
     ret

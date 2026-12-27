@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Latent attention. The cache holds the latent, not the keys and values of each head: 1.1 KB instead of 20 KB (20 heads) or
 // 82 KB (128 heads) for a position of a layer. Scores need no keys either: q . (K_b c) = (K_b' q) . c, so a head brings its
 // query into the latent space once (kb is stored transposed for that), then all heads read the same rows, which stay in the
@@ -233,6 +237,24 @@ static void heads_of(actx *c, const marg *g, int64_t t, int64_t h) {    // up to
 }
 static void heads_job(actx *c, int64_t j, void *p) { heads_of(c, p, j % c->n, j / c->n * 4); }
 
+// The same on the matrix unit: 32 tokens at a time, and two heads, which read the same rows
+static int64_t together(const mla *l) { return l->sink || l->row > 576 || l->n_head & 1 ? 1 : 2; }
+static void tile_job(actx *c, int64_t j, void *p) {
+    const mla *l = ((const marg *)p)->l;
+    int64_t n = together(l), tiles = (c->n + 31) / 32, t0 = j % tiles * 32, h = j / tiles * n, hd = l->nope + l->rot, br = c->n - t0 < 32 ? c->n - t0 : 32;
+    int64_t from = t0 * l->n_head + h;
+    for (int64_t t = t0; t < t0 + br; t++) for (int64_t i = 0; i < n; i++) {
+        float *in = b.abs + (t * l->n_head + h + i) * l->row;
+        turn_query(c, l, t, h + i, b.qs + t * A_STRIDE(l->n_head * hd) + (h + i) * hd, in);
+        k_to_f16((__fp16 *)(b.abs + (t * l->n_head + h) * l->row) + i * l->row, in, (size_t)l->row);     // in place, never past what is read
+    }
+    k_amx_flash_attn_prefill(&(struct amx_fa_args){
+        .q = (const __fp16 *)(b.abs + from * l->row), .k = l->cache, .v = l->cache, .out = b.mix + from * l->row,
+        .q_stride_bytes = l->n_head * l->row * 4, .o_stride_bytes = l->n_head * l->row * 4, .head_dim = l->row, .br = br, .pos0 = c->pos + t0,
+        .window = l->window, .ring = l->ring, .scale = l->scale, .sink = l->sink ? l->sink[h] : 0.0f, .has_sink = l->sink != NULL, .heads = n,
+    }, *(const int64_t *)((const uint8_t *)c->e->amx_fp + AF_BACKEND));
+}
+
 // ---------------------------------------------------------------- sparse attention
 
 static int64_t chosen(int64_t t) { int64_t n = 0; for (int64_t i = 0; i < b.p.runs[t]; i++) n += b.p.run[t * b.p.rs + i].n; return n; }
@@ -335,7 +357,9 @@ void a_mla(actx *c, const mla *l, const float *x, float *y) {
             mat kb = a_slice(&l->kb, h * l->lora, l->lora);
             a_mul(c, &kb, b.qs + h * hd, qs, b.abs + h * l->row, as);
         }
-        if (some) a_for(c, c->n, sparse_job, &g); else a_for(c, (H + 3) / 4 * c->n, heads_job, &g);
+        if (some) a_for(c, c->n, sparse_job, &g);
+        else if (c->n >= 16 && c->e->amx_fp && l->row <= 768) a_for(c, H / together(l) * ((c->n + 31) / 32), tile_job, &g);
+        else a_for(c, (H + 3) / 4 * c->n, heads_job, &g);
         for (int64_t h = 0; h < H; h++) {
             mat vb = a_slice(&l->vb, h * l->hv, l->hv);
             a_mul(c, &vb, b.mix + h * l->row, as, b.outs + h * l->hv, os);

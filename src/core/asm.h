@@ -1,7 +1,16 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Macros shared by the assembly files.
 #pragma once
 #include "bare.h"
+#ifdef BARE_M1
+.arch armv8.4-a+crc+dotprod+fp16+fp16fml+sha3
+#else
 .arch armv8.6-a+crc+dotprod+i8mm+fp16+fp16fml+sha3
+#endif
+#include "m1.h"
 
 .macro FUNC name                            // exported, C calling convention
 .globl _\name

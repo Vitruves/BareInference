@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Unified .bare Apple M3 native hardware tile kernels (100% pure hand-written ARM64 NEON / i8mm assembly).
 // Covers all 10 precision families (B2, B3, B4, B4A, B4I, B4M, B5, B6, B8, B16) for all 20 GGML quantizations.
 #include "gguf.h"
@@ -1516,3 +1520,168 @@ FUNC k_b16_mm_32x8
     add     sp, sp, #4096
     LOAD_D8_D15
     EPILOGUE
+
+// ================================================================
+// .bare v3 32x128 Superblock Kernels (pure ARM64 ldnp + sdot, ZERO XSUM_BIAS, zero-block skip!)
+//   B4S  (type 52): 2112B / 32x128 = 4.125 bpw (-8.3% DRAM vs Q4_0/B4), pre-signed 4-bit [-8..+7]
+//   B4AS (type 53): 2176B / 32x128 = 4.250 bpw (-15% vs B4A, -5.6% vs Q4_K), affine + precomputed act_sum
+// ================================================================
+
+// Ultra-fast B4S unpack: shl #4 (16*lo) + and #0xf0 (16*hi) -> 1 shift + 1 and (4-pipe NEON), divided by 16 FREE in scvtf #4!
+.macro B4S_PAIR a0, a1, r0, r1, lane
+    shl     v20.16b, \r0\().16b, #4         // 16 * signed_lo [-128..+112]
+    shl     v21.16b, \r1\().16b, #4
+    and     v22.16b, \r0\().16b, v27.16b    // 16 * signed_hi [-128..+112] (runs on all 4 SIMD pipes!)
+    and     v23.16b, \r1\().16b, v27.16b
+    sdot    \a0\().4s, v20.16b, v24.4b[\lane]
+    sdot    \a1\().4s, v21.16b, v24.4b[\lane]
+    sdot    \a0\().4s, v22.16b, v25.4b[\lane]
+    sdot    \a1\().4s, v23.16b, v25.4b[\lane]
+.endm
+
+.macro B4S_GROUP lane
+    ldnp    q28, q29, [x0]
+    ldnp    q30, q31, [x0, #32]
+    B4S_PAIR v8,  v9,  v28, v29, \lane
+    B4S_PAIR v10, v11, v30, v31, \lane
+    ldnp    q28, q29, [x0, #64]
+    ldnp    q30, q31, [x0, #96]
+    add     x0, x0, #128
+    B4S_PAIR v12, v13, v28, v29, \lane
+    B4S_PAIR v14, v15, v30, v31, \lane
+.endm
+
+.macro B4S_ACC_PAIR_SH4 o0, o1, a0, a1, sc_reg
+    scvtf   \a0\().4s, \a0\().4s, #4        // exact /16.0 in hardware (0 extra cycles!)
+    scvtf   \a1\().4s, \a1\().4s, #4
+    fcvtl   v28.4s, \sc_reg\().4h
+    fcvtl2  v29.4s, \sc_reg\().8h
+    fmul    v28.4s, v28.4s, v26.4s
+    fmul    v29.4s, v29.4s, v26.4s
+    fmla    \o0\().4s, \a0\().4s, v28.4s
+    fmla    \o1\().4s, \a1\().4s, v29.4s
+.endm
+
+.macro B4S_ACC_PAIR o0, o1, a0, a1, sc_reg
+    scvtf   \a0\().4s, \a0\().4s
+    scvtf   \a1\().4s, \a1\().4s
+    fcvtl   v28.4s, \sc_reg\().4h
+    fcvtl2  v29.4s, \sc_reg\().8h
+    fmul    v28.4s, v28.4s, v26.4s
+    fmul    v29.4s, v29.4s, v26.4s
+    fmla    \o0\().4s, \a0\().4s, v28.4s
+    fmla    \o1\().4s, \a1\().4s, v29.4s
+.endm
+
+// void k_b4s_dot_32x1(const uint8_t *w, const int8_t *hi, const float *scales, size_t nb32, float *out, size_t nrows)
+FUNC k_b4s_dot_32x1
+    SAVE_D8_D15
+    ZERO    v0, v1, v2, v3, v4, v5, v6, v7
+    lsr     x3, x3, #2                      // nb128 = nb32 / 4
+    cbz     x3, 9f
+    movi    v27.16b, #0xf0
+1:  prfm    pldl1strm, [x0, #2112]
+    prfm    pldl1strm, [x0, #2240]
+    prfm    pldl1strm, [x0, #2368]
+    ldp     q16, q17, [x0]                  // 32 x f16 scales loaded ONCE per 128 cols!
+    ldp     q18, q19, [x0, #32]
+    add     x0, x0, #64
+    mov     w11, #4
+2:  ldp     q24, q25, [x1], #32             // 32 int8 activations
+    ld1r    {v26.4s}, [x2], #4              // x_scale
+    ZERO    v8, v9, v10, v11, v12, v13, v14, v15
+    B4S_GROUP 0
+    B4S_GROUP 1
+    B4S_GROUP 2
+    B4S_GROUP 3
+    B4S_ACC_PAIR_SH4 v0, v1, v8,  v9,  v16
+    B4S_ACC_PAIR_SH4 v2, v3, v10, v11, v17
+    B4S_ACC_PAIR_SH4 v4, v5, v12, v13, v18
+    B4S_ACC_PAIR_SH4 v6, v7, v14, v15, v19
+    subs    w11, w11, #1
+    b.ne    2b
+    subs    x3, x3, #1
+    b.ne    1b
+9:  B_STORE_32 x4, x5
+    LOAD_D8_D15
+    ret
+
+.macro B4AS_PAIR a0, a1, r0, r1, lane
+    and     v20.16b, \r0\().16b, v27.16b
+    and     v21.16b, \r1\().16b, v27.16b
+    sdot    \a0\().4s, v20.16b, v24.4b[\lane]
+    sdot    \a1\().4s, v21.16b, v24.4b[\lane]
+    ushr    v20.16b, \r0\().16b, #4
+    ushr    v21.16b, \r1\().16b, #4
+    sdot    \a0\().4s, v20.16b, v25.4b[\lane]
+    sdot    \a1\().4s, v21.16b, v25.4b[\lane]
+.endm
+
+.macro B4AS_GROUP lane
+    ldnp    q28, q29, [x0]
+    ldnp    q30, q31, [x0, #32]
+    B4AS_PAIR v8,  v9,  v28, v29, \lane
+    B4AS_PAIR v10, v11, v30, v31, \lane
+    ldnp    q28, q29, [x0, #64]
+    ldnp    q30, q31, [x0, #96]
+    add     x0, x0, #128
+    B4AS_PAIR v12, v13, v28, v29, \lane
+    B4AS_PAIR v14, v15, v30, v31, \lane
+.endm
+
+// void k_b4as_dot_32x1_pre(const uint8_t *w, const int8_t *hi, const float *scales, size_t nb32, float *out, size_t nrows, const float *act_sum)
+FUNC k_b4as_dot_32x1_pre
+    SAVE_D8_D15
+    ZERO    v0, v1, v2, v3, v4, v5, v6, v7
+    lsr     x3, x3, #2                      // nb128 = nb32 / 4
+    cbz     x3, 9f
+    movi    v27.16b, #0x0f
+1:  prfm    pldl1strm, [x0, #2176]
+    prfm    pldl1strm, [x0, #2304]
+    prfm    pldl1strm, [x0, #2432]
+    // 1. Add min[0..31] * sum(act_sum[0..3]) ONCE per 128 cols!
+    ldr     q26, [x6], #16
+    faddp   v26.4s, v26.4s, v26.4s
+    faddp   s26, v26.2s
+    dup     v26.4s, v26.s[0]
+    ldp     q28, q29, [x0, #64]
+    ldp     q30, q31, [x0, #96]
+    fcvtl   v20.4s, v28.4h
+    fcvtl2  v21.4s, v28.8h
+    fmla    v0.4s, v20.4s, v26.4s
+    fmla    v1.4s, v21.4s, v26.4s
+    fcvtl   v20.4s, v29.4h
+    fcvtl2  v21.4s, v29.8h
+    fmla    v2.4s, v20.4s, v26.4s
+    fmla    v3.4s, v21.4s, v26.4s
+    fcvtl   v20.4s, v30.4h
+    fcvtl2  v21.4s, v30.8h
+    fmla    v4.4s, v20.4s, v26.4s
+    fmla    v5.4s, v21.4s, v26.4s
+    fcvtl   v20.4s, v31.4h
+    fcvtl2  v21.4s, v31.8h
+    fmla    v6.4s, v20.4s, v26.4s
+    fmla    v7.4s, v21.4s, v26.4s
+    // 2. Load 32 x f16 scales ONCE for all 4 sub-blocks
+    ldp     q16, q17, [x0]
+    ldp     q18, q19, [x0, #32]
+    add     x0, x0, #128
+    mov     w11, #4
+2:  ldp     q24, q25, [x1], #32
+    ld1r    {v26.4s}, [x2], #4
+    ZERO    v8, v9, v10, v11, v12, v13, v14, v15
+    B4AS_GROUP 0
+    B4AS_GROUP 1
+    B4AS_GROUP 2
+    B4AS_GROUP 3
+    B4S_ACC_PAIR v0, v1, v8,  v9,  v16
+    B4S_ACC_PAIR v2, v3, v10, v11, v17
+    B4S_ACC_PAIR v4, v5, v12, v13, v18
+    B4S_ACC_PAIR v6, v7, v14, v15, v19
+    subs    w11, w11, #1
+    b.ne    2b
+    subs    x3, x3, #1
+    b.ne    1b
+9:  B_STORE_32 x4, x5
+    LOAD_D8_D15
+    ret

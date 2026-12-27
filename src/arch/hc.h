@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Hyper-connections: the residual stream is hc streams of n_embd floats, one after the other for each token. Every block
 // reads one mix of them and adds its result to each with a weight of its own. hc.c
 #pragma once
@@ -44,4 +48,5 @@ void  k_hc_read(float *out, const float *x, const float *w, int64_t hc, int64_t 
 float k_hc_write(float *x, const float *y, const float *w, const float *mix, int64_t hc, int64_t n);    // returns x.x after it
 void  k_hc_gated(float *out, const float *v, const float *up, int64_t hc, int64_t s, int64_t n);    // mean of v[s] sigmoid(up[s]), s floats apart
 void  k_hc_norm(float *v, float *x, const float *y, float w, const float *gamma, int64_t n, float eps);    // x += w y; v = gamma x / rms(x)
+float k_hc_mix4(float *x, const float *y, const float *w, const float *mix, size_t n);               // k_hc_write for 4 streams with a mix
 void  k_hc_sinkhorn(float *m, int64_t steps, float soft_eps, float sum_eps);                        // 4 x 4 logits, in place

@@ -1,3 +1,8 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
+// Parts of this file come from another project and keep their own terms: see THIRD_PARTY.md.
 // IQ3_XXS and IQ3_S: 256 weights are a scale (fp16), 64 places in a grid whose entries are the sizes of 4 weights, a byte for one,
 // then their signs and 8 finer scales of 4 bits. The grids are those of llama.cpp (MIT license), shared by the CPU and the GPU.
 //   IQ3_XXS, 98 bytes:  {f16 d, u8 places[64], u32 words[8]}: 4 x 7 signs, the eighth makes their number even, then the scale s
@@ -76,8 +81,7 @@
 // What k_dequant_iq3_* and k_iq3_*_dot_4x1_q8 have in common. \kind = XXS or S. Between the macros:
 //   x0 super-block, x10 its next places, x15 the grid, v8-v9 signs left, a byte for 8 weights, v10-v11 the 8 scales, v15 ninth bits left,
 //   v12-v14 constants. Changes x9, x13, x14, x16, v4, v24-v30.
-.macro IQ3_CONST kind
-    ADDR    x15, _iq3_grid
+.macro IQ_SIGN_CONST
     movz    x9, #0x0201
     movk    x9, #0x0804, lsl #16
     movk    x9, #0x2010, lsl #32
@@ -88,6 +92,10 @@
     ext     v13.16b, v13.16b, v14.16b, #8   // for tbl: bytes 0 and 1, 8 times each
     movi    v14.16b, #2
     add     v14.16b, v13.16b, v14.16b       // bytes 2 and 3
+.endm
+.macro IQ3_CONST kind
+    ADDR    x15, _iq3_grid
+    IQ_SIGN_CONST
 .ifc \kind, S
     add     x15, x15, #1024
     movi    v30.8b, #0x1e
@@ -106,9 +114,11 @@
     cnt     v26.16b, v26.16b
     sli     \v\().16b, v26.16b, #7
 .endm
-.macro IQ3_HEAD kind                        // the signs and scales of the super-block at x0
+.macro IQ3_HEAD kind, packed=0              // packed: keep d in h4, the eight odd multipliers in v10.8b
     ldr     h4, [x0]
+.if !\packed
     fcvt    s4, h4
+.endif
     add     x10, x0, #2
 .ifc \kind, S
     ldur    d15, [x0, #66]
@@ -119,6 +129,11 @@
     shl     v10.8b, v10.8b, #1
     zip1    v10.8b, v10.8b, v11.8b
     and     v10.8b, v10.8b, v30.8b
+.if \packed
+    movi    v11.8b, #1
+    orr     v10.8b, v10.8b, v11.8b
+    .exitm
+.endif
     ushll   v10.8h, v10.8b, #0
     orr     v10.8h, #1
     ushll2  v11.4s, v10.8h, #0
@@ -132,10 +147,15 @@
     ushr    v11.4s, v9.4s, #27
     orr     v10.4s, #1
     orr     v11.4s, #1
-    scvtf   v10.4s, v10.4s, #2              // / 4
-    scvtf   v11.4s, v11.4s, #2
     IQ3_SEVENS v8
     IQ3_SEVENS v9
+.if \packed
+    uzp1    v10.8h, v10.8h, v11.8h
+    xtn     v10.8b, v10.8h
+    .exitm
+.endif
+    scvtf   v10.4s, v10.4s, #2              // / 4
+    scvtf   v11.4s, v11.4s, #2
 .endif
     fmul    v10.4s, v10.4s, v4.s[0]
     fmul    v11.4s, v11.4s, v4.s[0]
@@ -171,6 +191,9 @@
     IQ3_SIZES \a, x13, 0, 8
     IQ3_SIZES \b, x13, 32, 8
 .endif
+    IQ_SIGNS \a, \b
+.endm
+.macro IQ_SIGNS a, b                        // signs for the next 32 IQ2 or IQ3 weights
     tbl     v24.16b, {v8.16b}, v13.16b
     tbl     v25.16b, {v8.16b}, v14.16b
     ext     v8.16b, v8.16b, v9.16b, #4

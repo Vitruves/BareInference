@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // What a layer needs besides products and attention: norms, gates, positions, and the products merged with them for one token.
 #include "formats.h"
 
@@ -92,7 +96,7 @@ template <typename T> kernel void residual(constant Args &a [[buffer(0)]], GROUP
     bytes w = a.p0 + (ulong(t.x) * a.u0 + t.y * 8) * T::BYTES;
     device const half4 *h = (device const half4 *)a.p1 + t.y * 64;
     float s = 0;
-    UNROLL for (uint b = 0; b < 8; b++) s += dot32<T>(w + b * T::BYTES, l, [&](uint g) { return float4(h[b * 8 + g]); });
+    UNROLL for (uint b = 0; b < 8; b++) s += dot32_h<T>(w + b * T::BYTES, l, h + b * 8);
     atomic_fetch_add_explicit((device atomic_float *)a.p2 + t.x * 32 + l, s, memory_order_relaxed);
 }
 // out = act(G h) * (U h)   p0 G, p1 h (half), p2 out (half), p3 U   u0 columns / 32
@@ -106,7 +110,7 @@ template <typename T, bool GELU> kernel void feed(constant Args &a [[buffer(0)]]
         device const half4 *h = h0;
         float acc = 0;
         for (uint b = sg; b < a.u0; b += nsg, w += nsg * T::BYTES, h += nsg * 8)
-            acc += dot32<T>(w, l, [&](uint g) { return float4(h[g]); });
+            acc += dot32_h<T>(w, l, h);
         if (pass == 0) x = acc; else y = acc;
     }
     if (nsg > 1) {
@@ -149,7 +153,7 @@ kernel void gate_ple(constant Args &a [[buffer(0)]], GROUP, SIMD) {
 // Q, K and V heads of W x 128 values from x: norm of x, product, norm of the head, rotation. Q, K and V follow each other in p0.
 // p0 matrices, p1 x, p2 norm of x, p3 norm of Q, p4 of K, p5 cos and sin, p6 queries, p7 keys, p8 values (half)
 // u0 columns / 32, u1 heads, u2 kv heads, u3 ring, u4 1: V is K. Heads of 128 values leave V as it is, the others normalize it.
-template <typename T, uint W> kernel void project(constant Args &a [[buffer(0)]], GROUP, SIMD) {
+template <typename T, uint W> [[max_total_threads_per_threadgroup(1024)]] kernel void project(constant Args &a [[buffer(0)]], GROUP, SIMD) {
     threadgroup float part[32 * 32], squares[32];
     uint cols = nsg / (W * 4), n = a.u0 / cols, col = sg % cols * n, kind = (t.x >= a.u1) + (t.x >= a.u1 + a.u2);
     uint head = kind == 0 ? t.x : kind == 1 ? t.x - a.u1 : t.x - a.u1 - a.u2, matrix = W > 1 && kind == 2 && a.u4 ? t.x - a.u2 : t.x;
@@ -244,6 +248,100 @@ template <bool GELU> kernel void feed_vq3(constant Args &a [[buffer(0)]], GROUP,
     ((device half *)a.p2)[t.x * 32 + l] = half((GELU ? gelu(x) : silu(x)) * y);
 }
 EXPORT("silu_51", feed_vq3<false>) EXPORT("gelu_51", feed_vq3<true>)
+
+// Fused Gate+Up+Act for .bare v3 32x128 Superblock tiles (B4S=52, B4AS=53, VQ2S=54, VQ3S=55)
+template <typename S, bool GELU> kernel void feed_s(constant Args &a [[buffer(0)]], GROUP, SIMD) {
+    threadgroup float ps_g[4 * 32], ps_u[4 * 32];
+    uint nb128 = a.u0 >> 2;
+    device const half4 *h0 = (device const half4 *)a.p1 + sg * 32;
+    float x = 0, y = 0;
+    for (uint pass = 0; pass < 2; pass++) {
+        bytes w = (pass ? a.p3 : a.p0) + (ulong(t.x) * nb128 + sg) * S::BYTES;
+        device const half4 *h = h0;
+        float acc = 0;
+        for (uint sb = sg; sb < nb128; sb += nsg, w += nsg * S::BYTES, h += nsg * 32) {
+            float2 dm = S::dm(w, l);
+            float p = 0, sum = 0;
+            #pragma clang loop unroll(disable)
+            for (uint j = 0; j < 4; j++) {
+                bytes sub = w + (S::HAS_MIN ? 128u : 64u) + j * 512u;
+                device const half4 *hj = h + j * 8;
+                uint q0 = ((device const uint *)(sub +   0))[l];
+                uint q1 = ((device const uint *)(sub + 128))[l];
+                uint q2 = ((device const uint *)(sub + 256))[l];
+                uint q3 = ((device const uint *)(sub + 384))[l];
+                auto dec = [&](uint u) -> float4 {
+                    if (S::HAS_MIN) return float4(half4(as_type<uchar4>(u & 0x0F0F0F0Fu)));
+                    return float4(half4(as_type<uchar4>((u & 0x0F0F0F0Fu) ^ 0x08080808u)) - half4(8));
+                };
+                float4 v0 = float4(hj[0]), v1 = float4(hj[1]), v2 = float4(hj[2]), v3 = float4(hj[3]);
+                float4 v4 = float4(hj[4]), v5 = float4(hj[5]), v6 = float4(hj[6]), v7 = float4(hj[7]);
+                p += dot(dec(q0), v0) + dot(dec(q1), v1) + dot(dec(q2), v2) + dot(dec(q3), v3)
+                   + dot(dec(q0 >> 4), v4) + dot(dec(q1 >> 4), v5) + dot(dec(q2 >> 4), v6) + dot(dec(q3 >> 4), v7);
+                if (S::HAS_MIN) sum += dot(v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7, 1);
+            }
+            acc += S::HAS_MIN ? (p * dm.x + sum * dm.y) : (p * dm.x);
+        }
+        if (pass == 0) x = acc; else y = acc;
+    }
+    if (nsg > 1) {
+        ps_g[sg * 32 + l] = x; ps_u[sg * 32 + l] = y;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg) return;
+        for (uint i = 1; i < nsg; i++) { x += ps_g[i * 32 + l]; y += ps_u[i * 32 + l]; }
+    }
+    ((device half *)a.p2)[t.x * 32 + l] = half((GELU ? gelu(x) : silu(x)) * y);
+}
+EXPORT("silu_52", feed_s<B4S,  false>) EXPORT("gelu_52", feed_s<B4S,  true>)
+EXPORT("silu_53", feed_s<B4AS, false>) EXPORT("gelu_53", feed_s<B4AS, true>)
+
+template <uint IS_VQ3, bool GELU> kernel void feed_vqs(constant Args &a [[buffer(0)]], GROUP, SIMD) {
+    threadgroup float ps_g[4 * 32], ps_u[4 * 32];
+    threadgroup float tg_x[4 * 32];
+    threadgroup half2 tg_cb[IS_VQ3 ? 64 : 16];
+    constexpr uint BYTES = IS_VQ3 ? VQ3S::BYTES : VQ2S::BYTES;
+    constexpr uint SUB   = IS_VQ3 ? 384 : 256;
+    constexpr uint NCB   = IS_VQ3 ? 64 : 16;
+    for (uint i = sg * 32 + l; i < NCB; i += nsg * 32) tg_cb[i] = IS_VQ3 ? VQ3_CB_H[i] : VQ2_CB_H[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint nb128 = a.u0 >> 2;
+    device const half *h0 = (device const half *)a.p1 + sg * 128;
+    float x = 0, y = 0;
+    for (uint pass = 0; pass < 2; pass++) {
+        bytes w = (pass ? a.p3 : a.p0) + (ulong(t.x) * nb128 + sg) * BYTES;
+        device const half *h = h0;
+        float acc = 0;
+        for (uint sb = sg; sb < nb128; sb += nsg, w += nsg * BYTES, h += nsg * 128) {
+            float d = float(((device const half *)w)[l]);
+            float p = 0;
+            #pragma clang loop unroll(disable)
+            for (uint j = 0; j < 4; j++) {
+                float wv = float(h[j * 32 + l]);
+                UNROLL for (uint step = 1; step < 32; step <<= 1) {
+                    float o = simd_shuffle_xor(wv, step);
+                    wv = (l & step) ? (o - wv) : (o + wv);
+                }
+                tg_x[sg * 32 + l] = wv * 0.17677669529663688f;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup const float4 *xh = (threadgroup const float4 *)(tg_x + sg * 32);
+                p += IS_VQ3 ? vq3s_sub_dot32_tg(w + 64 + j * SUB, l, xh, tg_cb)
+                            : vq2s_sub_dot32_tg(w + 64 + j * SUB, l, xh, tg_cb);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            acc += p * d;
+        }
+        if (pass == 0) x = acc; else y = acc;
+    }
+    if (nsg > 1) {
+        ps_g[sg * 32 + l] = x; ps_u[sg * 32 + l] = y;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg) return;
+        for (uint i = 1; i < nsg; i++) { x += ps_g[i * 32 + l]; y += ps_u[i * 32 + l]; }
+    }
+    ((device half *)a.p2)[t.x * 32 + l] = half((GELU ? gelu(x) : silu(x)) * y);
+}
+EXPORT("silu_54", feed_vqs<0, false>) EXPORT("gelu_54", feed_vqs<0, true>)
+EXPORT("silu_55", feed_vqs<1, false>) EXPORT("gelu_55", feed_vqs<1, true>)
 FEED(4, G4)
 MERGED(37, B8)
 MERGED(4, G4)
@@ -279,16 +377,23 @@ inline float4 channel(constant Args &a, int n, uint i) {
 }
 // Convolution over 4 tokens, silu, and unit length for the first u2 heads.  p2 weights [channel][4], p3 out  u0, u1 strides
 // Optional p4: when non-null, saves raw channel(t.x) to p4 (stride u1) and writes out p3 with stride u1 (for zero-reforward GDN rollback).
+// Optional u3: when non-zero (n==1, p4==0), shifts conv state p1[0..2] in-place (fuses convolve_keep, saving 24 dispatches/tok!).
 kernel void convolve(constant Args &a [[buffer(0)]], GROUP) {
     uint i = t.y * 32 + l;
     float4x4 w = transpose(*(device const float4x4 *)((device const float4 *)a.p2 + i * 4));
-    float4 s = 0, raw = 0;
-    UNROLL for (int j = 0; j < 4; j++) {
-        float4 v = channel(a, int(t.x) + j - 3, i);
-        if (j == 3) raw = v;
-        s += v * w[j];
+    float4 v0 = channel(a, int(t.x) - 3, i);
+    float4 v1 = channel(a, int(t.x) - 2, i);
+    float4 v2 = channel(a, int(t.x) - 1, i);
+    float4 v3 = channel(a, int(t.x),     i);
+    float4 s = v0 * w[0] + v1 * w[1] + v2 * w[2] + v3 * w[3];
+    if (a.p4) ((device float4 *)a.p4)[ulong(t.x) * a.u1 / 4 + i] = v3;
+    else if (a.u3) {
+        device float4 *dst = (device float4 *)a.p1;
+        uint st4 = a.u1 / 4;
+        dst[0 * st4 + i] = v1;
+        dst[1 * st4 + i] = v2;
+        dst[2 * st4 + i] = v3;
     }
-    if (a.p4) ((device float4 *)a.p4)[ulong(t.x) * a.u1 / 4 + i] = raw;
     s /= 1 + exp(-s);
     if (t.y < a.u2) s *= rsqrt(simd_sum(dot(s, s)) + 1e-6f);
     ((device float4 *)a.p3)[ulong(t.x) * (a.p4 ? a.u1 : a.u0) / 4 + i] = s;

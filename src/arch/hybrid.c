@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Models whose layers mix attention with recurrent layers (gdn.c, mamba.c, conv.c): what differs is a table filled by load.
 #include "recur.h"
 #include "moe.h"
@@ -97,6 +101,7 @@ static void attn_out(actx *c, const attn *t, const rbuf *b, float *y) {
     arch *a = c->a;
     attn_arg g = {t, b};
     float *k = b->in + t->qw + t->qg;
+    a_ahead(c, &t->o);
     a_attend(c, &(aattn){.kv = &t->kv, .n_head = t->n_head, .q = b->in, .qs = b->is, .k = k, .v = k + t->kw, .ks = b->is, .vs = b->is, .rope = t->rope,
                          .rot = a->rot, .interleaved = ((model_t *)a->priv)->inter, .scale = t->scale, .out = b->mid, .os = b->ms, .first = qkv_job, .arg = &g});
     a_prep_after(c, gate_job, &g, b->mid, b->ms, t->o.cols);
@@ -218,7 +223,7 @@ static void load(arch *a) {
         ffn_load(a, d, l, i);
     }
     rbuf_alloc(&d->b);
-    d->h = a_batch(a, w); d->y = a_batch(a, w); d->y2 = falcon || d->lat ? a_batch(a, w) : NULL;
+    d->h = a_wide(a, w); d->y = a_wide(a, w); d->y2 = falcon || d->lat ? a_batch(a, w) : NULL;
     for (int64_t i = 0; i < n; i++) if (d->l[i].moe.dim) d->l[i].moe.route = d->h;
 }
 static void reset(arch *a) {
@@ -237,16 +242,17 @@ static void reset(arch *a) {
 // ---------------------------------------------------------------- the pass
 
 typedef struct { int32_t outs; const float *post, *bias; } pending;     // y (and y2) still to be added to x
-typedef struct { pending p; const float *norm; } step_arg;
+typedef struct { pending p; const float *norm; int64_t at; } step_arg;    // at: of the first token in x, h and y, which have the whole pass
 static void step_job(actx *c, int64_t t, void *p) {                     // x += y, h = norm(x)
     const step_arg *g = p;
     arch *a = c->a;
     model_t *d = a->priv;
     int64_t w = a->n_embd;
+    t += g->at;
     float *x = a->x + t * w, *y = d->y + t * w;
     if (g->p.outs) {
         if (g->p.bias) k_axpy(y, g->p.bias, (size_t)w, 1.0f);
-        if (g->p.outs > 1) k_add(y, d->y2 + t * w, (size_t)w);
+        if (g->p.outs > 1) k_add(y, d->y2 + (t - g->at) * w, (size_t)w);
         if (g->p.post) k_rmsnorm_eps(y, y, g->p.post, (size_t)w, a->eps);
         if (d->residual != 1.0f) k_scale(y, (size_t)w, d->residual);
         if (d->keep != 0) { k_scale(d->h + t * w, (size_t)w, d->keep); memcpy(x, d->h + t * w, (size_t)w * 4); }
@@ -271,65 +277,85 @@ static void ffn_job(actx *c, int64_t t, void *p) {
     else k_swiglu(u, up, ff);
 }
 
-static void pass(actx *c) {
+static pending left(const layer *l) {                                   // what layer l has not added to x at its end
+    if (l->lat_down.w) return (pending){2, NULL, NULL};
+    if (l->ffn == EXPERTS) return (pending){1, l->p2, NULL};
+    if (l->ffn) return (pending){1, l->p2, l->down_b};
+    if (l->mix == LATENT) return (pending){1, NULL, NULL};
+    return l->mix ? (pending){l->mix == (ATTN | MAMBA2) ? 2 : 1, l->p1, l->mix & ATTN ? l->at.ob : NULL} : (pending){0};
+}
+static void part(actx *c, int64_t i, int64_t from) {
     arch *a = c->a;
     model_t *d = a->priv;
     const rbuf *b = &d->b;
     int64_t w = a->n_embd;
-    pending p = {0};
-    for (int64_t i = 0; i < a->n_layer; i++) {
-        const layer *l = &d->l[i];
-        if (l->mix == LATENT) {
-            a_for(c, c->n, step_job, &(step_arg){p, l->n1});
-            a_mla(c, &l->la, d->h, d->y);
-            p = (pending){1, NULL, NULL};
-        } else if (l->mix) {
-            int64_t at = l->mix & ATTN ? d->at_w : 0;
-            a_prep_after(c, step_job, &(step_arg){p, l->n1}, d->h, w, w);
-            if (l->mix & ATTN) attn_in(c, &l->at, b);
-            if (l->mix & GDN) gdn_in(c, &l->g, b);
-            if (l->mix & KDA) kda_in(c, &l->kd, b);
-            if (l->mix & LIGHT) lightning_in(c, &l->li, b);
-            if (l->mix & MAMBA1) mamba1_in(c, &l->m1, b);
-            if (l->mix & MAMBA2) mamba2_in(c, &l->m2, b, at);
-            if (l->mix & CONV) sconv_in(c, &l->sc, b);
-            a_barrier(c);
-            if (l->mix & ATTN) attn_out(c, &l->at, b, d->y);
-            if (l->mix & GDN) gdn_out(c, &l->g, b, d->y);
-            if (l->mix & KDA) kda_out(c, &l->kd, b, d->y);
-            if (l->mix & LIGHT) lightning_out(c, &l->li, b, d->y);
-            if (l->mix & MAMBA1) mamba1_out(c, &l->m1, b, d->y);
-            if (l->mix & MAMBA2) mamba2_out(c, &l->m2, b, at, l->mix & ATTN ? d->y2 : d->y);
-            if (l->mix & CONV) sconv_out(c, &l->sc, b, d->y);
-            p = (pending){l->mix == (ATTN | MAMBA2) ? 2 : 1, l->p1, l->mix & ATTN ? l->at.ob : NULL};
-        }
-        if (l->lat_down.w) {
-            a_prep_after(c, step_job, &(step_arg){p, l->n2}, d->h, w, w);
-            a_mulp(c, &l->lat_down, d->lat, l->moe.dim);
-            a_mulp(c, &l->up, b->in, b->is);
-            a_barrier(c);
-            a_moe(c, &l->moe, d->lat, d->lat2);
-            a_mul(c, &l->lat_up, d->lat2, l->moe.dim, d->y, w);
-            a_prep_after(c, ffn_job, &(ffn_arg){l, b}, b->in, b->is, l->ff);
-            a_mulp(c, &l->down, d->y2, w);
-            a_barrier(c);
-            p = (pending){2, NULL, NULL};
-        } else if (l->ffn == EXPERTS) {
-            a_for(c, c->n, step_job, &(step_arg){p, l->n2});
-            a_moe(c, &l->moe, d->h, d->y);
-            p = (pending){1, l->p2, NULL};
-        } else if (l->ffn) {
-            a_prep_after(c, step_job, &(step_arg){p, l->n2}, d->h, w, w);
-            if (l->ffn == GLU) a_mulp(c, &l->gate, b->in, b->is);
-            a_mulp(c, &l->up, b->in + (l->ffn == GLU ? l->ff : 0), b->is);
-            a_barrier(c);
-            a_prep_after(c, ffn_job, &(ffn_arg){l, b}, b->in, b->is, l->ff);
-            a_mulp(c, &l->down, d->y, w);
-            a_barrier(c);
-            p = (pending){1, l->p2, l->down_b};
-        }
+    float *h = d->h + from * w, *y = d->y + from * w;
+    pending p = i ? left(&d->l[i - 1]) : (pending){0};
+    if (i == a->n_layer) { a_for(c, c->n, step_job, &(step_arg){p, NULL, from}); return; }
+    const layer *l = &d->l[i];
+    if (l->mix == LATENT) {
+        a_for(c, c->n, step_job, &(step_arg){p, l->n1, from});
+        a_mla(c, &l->la, h, y);
+        p = (pending){1, NULL, NULL};
+    } else if (l->mix) {
+        int64_t at = l->mix & ATTN ? d->at_w : 0;
+        a_prep_after(c, step_job, &(step_arg){p, l->n1, from}, h, w, w);
+        if (l->mix & ATTN) attn_in(c, &l->at, b);
+        if (l->mix & GDN) gdn_in(c, &l->g, b);
+        if (l->mix & KDA) kda_in(c, &l->kd, b);
+        if (l->mix & LIGHT) lightning_in(c, &l->li, b);
+        if (l->mix & MAMBA1) mamba1_in(c, &l->m1, b);
+        if (l->mix & MAMBA2) mamba2_in(c, &l->m2, b, at);
+        if (l->mix & CONV) sconv_in(c, &l->sc, b);
+        a_barrier(c);
+        if (l->mix & ATTN) attn_out(c, &l->at, b, y);
+        if (l->mix & GDN) gdn_out(c, &l->g, b, y);
+        if (l->mix & KDA) kda_out(c, &l->kd, b, y);
+        if (l->mix & LIGHT) lightning_out(c, &l->li, b, y);
+        if (l->mix & MAMBA1) mamba1_out(c, &l->m1, b, y);
+        if (l->mix & MAMBA2) mamba2_out(c, &l->m2, b, at, l->mix & ATTN ? d->y2 : y);
+        if (l->mix & CONV) sconv_out(c, &l->sc, b, y);
+        p = (pending){l->mix == (ATTN | MAMBA2) ? 2 : 1, l->p1, l->mix & ATTN ? l->at.ob : NULL};
     }
-    a_for(c, c->n, step_job, &(step_arg){p, NULL});
+    if (l->lat_down.w) {
+        a_prep_after(c, step_job, &(step_arg){p, l->n2, from}, h, w, w);
+        a_mulp(c, &l->lat_down, d->lat, l->moe.dim);
+        a_mulp(c, &l->up, b->in, b->is);
+        a_barrier(c);
+        a_moe(c, &l->moe, d->lat, d->lat2);
+        a_mul(c, &l->lat_up, d->lat2, l->moe.dim, y, w);
+        a_prep_after(c, ffn_job, &(ffn_arg){l, b}, b->in, b->is, l->ff);
+        a_mulp(c, &l->down, d->y2, w);
+        a_barrier(c);
+    } else if (l->ffn == EXPERTS) a_for(c, c->n, step_job, &(step_arg){p, l->n2, from});        // a_long goes on
+    else if (l->ffn) {
+        a_prep_after(c, step_job, &(step_arg){p, l->n2, from}, h, w, w);
+        if (l->ffn == GLU) a_mulp(c, &l->gate, b->in, b->is);
+        a_mulp(c, &l->up, b->in + (l->ffn == GLU ? l->ff : 0), b->is);
+        a_ahead(c, &l->down);
+        a_barrier(c);
+        a_prep_after(c, ffn_job, &(ffn_arg){l, b}, b->in, b->is, l->ff);
+        a_mulp(c, &l->down, y, w);
+        a_barrier(c);
+    }
+}
+static const amoe *moe_of(const arch *a, int64_t i) {
+    const layer *l = &((const model_t *)a->priv)->l[i];
+    return l->ffn == EXPERTS && !l->lat_down.w ? &l->moe : NULL;
+}
+static along long_of(const model_t *d) { return (along){part, moe_of, d->h, d->y}; }
+static void pass(actx *c) {
+    along g = long_of(c->a->priv);
+    a_long(c, &g);
     a_output(c);
 }
-const archdef arch_hybrid = {" qwen35+rest granitemoe minimax-01 zonos3 qwen35moe qwen3next clover_moe lfm2 lfm2moe lfm3 nemotron_h nemotron_h_moe granitehybrid falcon-h1 jamba mamba mamba2 plamo2 kimi-linear bailingmoe3 ", load, pass, reset};
+static void load_all(arch *a) {
+    a_long_load(a);
+    load(a);
+    const model_t *d = a->priv;
+    along g = long_of(d);
+    int experts = 0;
+    for (int64_t i = 0; i < a->n_layer; i++) experts |= moe_of(a, i) != NULL;
+    a_long_open(a, experts && !d->y2, &g);              // y2 has the rows of one part
+}
+const archdef arch_hybrid = {" qwen35+rest granitemoe minimax-01 zonos3 qwen35moe qwen3next clover_moe lfm2 lfm2moe lfm3 nemotron_h nemotron_h_moe granitehybrid falcon-h1 jamba mamba mamba2 plamo2 kimi-linear bailingmoe3 ", load_all, pass, reset};

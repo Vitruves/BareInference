@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // The parts of the GPU side that are not worth assembly: which kernels a model needs, hybrid GPU+CPU AMX scheduling, and scoring without the output screen.
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
@@ -19,12 +23,13 @@
 #include "kernels.h"
 #include "model.h"
 #include "wave.h"
+#include "experts.h"
 
 typedef struct { const char *name; int64_t pipe; } agx_entry;
 extern int64_t metal_agx_batch(const char *path, const agx_entry *list, int64_t n);
 extern void *metal_gpu_device(void);
 
-// Hardware Metal GPU busy-time telemetry (--stats), zero overhead when disabled.
+// Hardware Metal GPU busy-time telemetry (-vv), zero overhead when disabled.
 static int gpu_stats_on = 0;
 static double gpu_busy_s = 0.0, gpu_last_end = 0.0;
 static uint64_t gpu_cb_count = 0;
@@ -75,45 +80,37 @@ uint64_t model_gpu_alloc_bytes(void) {
 static int agx_loaded = 0;
 int model_gpu_agx_count(void) { return agx_loaded; }
 
+// The archive can also contain the expert pipelines compiled for this Mac.
+const char *gpu_archive_path(char *path, size_t size) {
+    const char *no_agx = getenv("BARE_NO_AGX");
+    if (no_agx && no_agx[0] && strcmp(no_agx, "0") != 0) return NULL;
+    if (access("build/gpu.archive", R_OK) == 0) return "build/gpu.archive";
+    char exe[1024], resolved[PATH_MAX];
+    uint32_t sz = sizeof exe;
+    if (_NSGetExecutablePath(exe, &sz)) return NULL;
+    char *dir = realpath(exe, resolved) ? resolved : exe, *slash = strrchr(dir, '/');
+    if (!slash) return NULL;
+    *slash = 0;
+    static const char *const names[] = {"build/gpu.archive", "../share/bare/gpu.archive", "gpu.archive"};
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        int n = snprintf(path, size, "%s/%s", dir, names[i]);
+        if (n > 0 && (size_t)n < size && access(path, R_OK) == 0) return path;
+    }
+    return NULL;
+}
+
 // Load hand-written Apple M3 AGX3 machine-code pipelines from gpu.archive (0 ms compile time,
 // verified with MTLPipelineOptionFailOnBinaryArchiveMiss; skips cleanly on non-M3 or if BARE_NO_AGX=1).
 static void load_agx_archive(void) {
-    const char *no_agx = getenv("BARE_NO_AGX");
-    if (no_agx && no_agx[0] && strcmp(no_agx, "0") != 0) return;
     static const agx_entry list[] = {
         {"mv_47",   P_MV   + TYPE_BP4},
         {"silu_47", P_SILU + TYPE_BP4},
         {"gelu_47", P_GELU + TYPE_BP4},
     };
     const int64_t n = (int64_t)(sizeof list / sizeof *list);
-    if (access("build/gpu.archive", R_OK) == 0) {
-        agx_loaded = (int)metal_agx_batch("build/gpu.archive", list, n);
-        return;
-    }
-    // Fallback: look relative to the executable (local repo or make install PREFIX/share/bare/gpu.archive)
-    char exe[1024], real[1024], path[1152];
-    uint32_t sz = (uint32_t)sizeof exe;
-    if (_NSGetExecutablePath(exe, &sz) == 0) {
-        const char *base = realpath(exe, real) ? real : exe;
-        char dir[1024];
-        snprintf(dir, sizeof dir, "%s", base);
-        char *slash = strrchr(dir, '/');
-        if (slash) {
-            *slash = '\0';
-            static const char *const rels[] = {
-                "%s/build/gpu.archive",
-                "%s/../share/bare/gpu.archive",
-                "%s/gpu.archive",
-            };
-            for (size_t i = 0; i < sizeof rels / sizeof *rels; i++) {
-                snprintf(path, sizeof path, rels[i], dir);
-                if (access(path, R_OK) == 0) {
-                    agx_loaded = (int)metal_agx_batch(path, list, n);
-                    return;
-                }
-            }
-        }
-    }
+    char buf[PATH_MAX];
+    const char *path = gpu_archive_path(buf, sizeof buf);
+    if (path) agx_loaded = (int)metal_agx_batch(path, list, n);
 }
 
 // ---- Hybrid GPU + CPU AMX co-execution (MTLSharedEvent) for batched prefill & verify (16 <= n <= 128) ----
@@ -130,7 +127,9 @@ void model_gpu_set_hybrid(int on) { hybrid_enabled = on ? 1 : 0; }
 
 static int hybrid_fast_type(int t) {
     switch (t) {
-    case TYPE_B4: case TYPE_B8: case TYPE_BP4:
+    case TYPE_B4: case TYPE_B8: case TYPE_B4A: case TYPE_BP4:
+    case TYPE_VQ2: case TYPE_VQ3:
+    case TYPE_B4S: case TYPE_B4AS: case TYPE_VQ2S: case TYPE_VQ3S: case TYPE_B12:
     case TYPE_Q4_0: case TYPE_Q8_0: case TYPE_Q4_1:
     case TYPE_Q4_K: case TYPE_Q5_K: case TYPE_Q6_K:
     case TYPE_F16: case TYPE_BF16:
@@ -144,7 +143,7 @@ static int hybrid_fast_type(int t) {
 static int64_t hybrid_gpu_rows(int64_t rows, int64_t n, int type) {
     if (rows < 2048 || !hybrid_fast_type(type)) return rows;
     int pct;
-    int is_tile = (type == TYPE_B4 || type == TYPE_B8 || type == TYPE_BP4);
+    int is_tile = (type >= TYPE_B4 && type <= TYPE_B12 && type != TYPE_MXFP4);
     if (n <= 16)      pct = is_tile ? 68 : 74;
     else if (n <= 32) pct = is_tile ? 58 : 65;
     else              pct = is_tile ? 54 : 62;
@@ -172,7 +171,7 @@ int64_t hybrid_begin(const engine *e, int64_t n, int64_t cpu_minus_gpu,
     hybrid_run.event = ev;
     hybrid_run.jobs = hybrid_jobs;
     if (!hybrid_enabled || !hybrid_rows || wave.on || !ev || !e->amx_fp || e->amx_layers) return 0;
-    if (!model_screen_ready() || !__atomic_load_n(&kernels_ready, __ATOMIC_ACQUIRE)) return 0; // avoid CPU contention during cold screen/pipeline build
+    if ((e->screen && !model_screen_ready()) || !__atomic_load_n(&kernels_ready, __ATOMIC_ACQUIRE)) return 0; // avoid CPU contention during cold screen/pipeline build
     // Row-splitting adds 2-3 MTLSharedEvent syncs per layer + CPU mmap page faults: only pays on compute-bound batches
     // (n >= 32) whose weights fit comfortably in RAM without competing with Metal's wired working set.
     if (n < 32 || n > MAX_BATCH) return 0;
@@ -275,7 +274,7 @@ static _Atomic int64_t planned, layers_done;                            // pairs
 static _Atomic int gpu_ended, cpu_busy;
 static _Atomic uint64_t asleep;                                         // ns that the CPU waited for the GPU in this pair
 static dispatch_semaphore_t gpu_go, gpu_end;
-static double gpu_speed, ratio[3] = {0.5, 0.3, 0.2};                    // tok/s; what the CPU does of that: cool, warm, hot
+static double gpu_speed, ratio[3] = {0.38, 0.28, 0.18};                 // tok/s; CPU/GPU throughput ratio: cool, warm, hot
 
 static double seconds(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
 static uint64_t value_of(int64_t j) { return first_value + (uint64_t)(j * (prompt.e->n_layer + 1)); }
@@ -313,17 +312,20 @@ static double learn(int64_t j) {
     return each * (layers - done);
 }
 
-// The sizes of pair j, which begins at token at
+// Single optimal split (G0, C0) per wave batch: GPU reads weights ONCE (32-aligned ~70-75%), CPU AMX runs
+// ONE concurrent batch (<= MAX_BATCH = 128) one layer behind — eliminates 5x redundant weight reads of tiny slices!
 static void plan(int64_t j, int64_t at) {
-    double left = j ? learn(j - 1) * gpu_speed : 0, r = ratio[prompt.warm];             // left: in tokens of the GPU
-    int64_t rest = prompt.n - at, g = ((int64_t)(left + CPU_PART / r) + 20) & ~31ll, c = CPU_PART;
+    double r = ratio[prompt.warm];
+    if (j > 0) learn(j - 1);
+    int64_t rest = prompt.n - at;
+    int64_t c = (int64_t)((double)rest * r / (1.0 + r));
+    if (c > MAX_BATCH) c = MAX_BATCH;
+    int64_t g = (rest - c + 16) & ~31ll;
     if (g < 32) g = 32;
-    if (rest < g + c + 64 || j == PAIRS) {                              // the last pair: both end at the same time
-        c = rest > left ? (int64_t)(((double)rest - left) * r / (1 + r)) : 0;
-        g = (rest - (c < MAX_BATCH ? c : MAX_BATCH) + 12) & ~31ll;
-        c = rest - g;
-        if (c < 12 || c > MAX_BATCH) c = 0, g = rest;
-    }
+    if (g > rest) g = rest;
+    c = rest - g;
+    while (c > MAX_BATCH && g + 32 <= rest) { g += 32; c -= 32; }
+    if (c < 16 || c > MAX_BATCH || g < 32) { c = 0; g = rest; }
     pair[j].at = at; pair[j].g = g; pair[j].c = c; pair[j].cpu_from = 0; pair[j].cpu_to = 0;
     planned = j + 1;
 }
@@ -378,18 +380,26 @@ static int64_t heat(void) {                                             // 0: co
 // prompts (many == 1, wave_pass), a cool machine runs both sides when weights fit in RAM; on a warm machine the
 // measured speeds decide.
 static double speed[2][2];                                              // of few or many tokens, by the GPU alone or by both
+static int again(int many) {                                            // time to measure the slower way once more: twice as rare each time it stays slower
+    static struct { int since, gap, best; } w[2] = {{0, 8, -1}, {0, 8, -1}};
+    int best = speed[many][1] > speed[many][0];
+    if (best != w[many].best) { w[many].best = best; w[many].since = 0; w[many].gap = 8; }
+    if (++w[many].since < w[many].gap) return 0;
+    w[many].since = 0;
+    if (w[many].gap < 256) w[many].gap *= 2;
+    return 1;
+}
 static int both_pay(int many, int64_t warm) {
-    static int turn;
     double *s = speed[many];
     if (!many) {
         if (!s[0]) return 0;                                            // first short/medium prompt: pure GPU for instant TTFT
         if (!s[1]) return warm < 2;                                     // probe hybrid once when not hot
-        return (s[1] > s[0]) != (++turn % 8 == 0);
+        return (s[1] > s[0]) != again(many);
     }
-    if (!warm) { s[0] = s[1] = 0; return 1; }
-    if (!s[0] && !s[1]) return warm == 1;
-    if (!s[0] || !s[1]) return !s[1];
-    return (s[1] > s[0]) != (++turn % 8 == 0);
+    // Always preserve measured speed history (cool & warm) so we pick the genuinely faster path!
+    if (!s[1]) return warm < 2;                                         // try single-split wave first when not hot
+    if (!s[0]) return 0;                                                // then measure pure GPU baseline once
+    return (s[1] > s[0]) != again(many);
 }
 
 static int64_t wave_pass(engine *e, const int32_t *tokens, int64_t n, int64_t pos, int64_t want, int64_t warm) {
@@ -410,7 +420,8 @@ static int64_t wave_pass(engine *e, const int32_t *tokens, int64_t n, int64_t po
         wait_for_gpu(value_of(j) + 1);
         cpu_busy = 1;
         pair[j].cpu_from = seconds();
-        model_forward(e, tokens + at, c, pos + at, at + c < n ? WANT_NONE : want);
+        int64_t cpu_want = at + c < n ? WANT_NONE : (want == WANT_DIRECT ? WANT_ALL : want);
+        model_forward(e, tokens + at, c, pos + at, cpu_want);
         metal_event_set(wave.behind, value_of(j) + (uint64_t)e->n_layer);
         pair[j].cpu_to = seconds();
         cpu_busy = 0;
@@ -427,8 +438,10 @@ int64_t model_forward_both(engine *e, const int32_t *tokens, int64_t n, int64_t 
     int many = n >= WAVE_MIN;
     int min_n = many ? WAVE_MIN : 32;
     int fits = many ? hybrid_mem_fits(e, 1, 2) : hybrid_mem_fits(e, 2, 5);
-    int can = hybrid_enabled && fits && n >= min_n && n <= GPU_BATCH && (want == WANT_NONE || want == WANT_TOP) && e->n_threads > 1
-        && e->amx_fp && !e->amx_layers && !model_gpu_mode() && model_screen_ready() && __atomic_load_n(&kernels_ready, __ATOMIC_ACQUIRE) && (!many || wave_ready());
+    int can = hybrid_enabled && fits && n >= min_n && n <= GPU_BATCH
+        && (want == WANT_NONE || want == WANT_TOP || want == WANT_DIRECT) && e->n_threads > 1
+        && e->amx_fp && !e->amx_layers && !model_gpu_mode() && (!e->screen || model_screen_ready())
+        && __atomic_load_n(&kernels_ready, __ATOMIC_ACQUIRE) && (!many || wave_ready());
     if (!can) return model_forward_gpu(e, tokens, n, pos, want);
     int64_t warm = heat(), ok;
     int both = both_pay(many, warm);
@@ -440,19 +453,15 @@ int64_t model_forward_both(engine *e, const int32_t *tokens, int64_t n, int64_t 
         hybrid_rows = 1;
     }
     double s = (double)(many ? n : n + 40) / (seconds() - start);       // the time of the GPU for few tokens is about that of 40 more
-    if (!many || warm) speed[many][both] = speed[many][both] ? (speed[many][both] + s) / 2 : s;
+    speed[many][both] = speed[many][both] ? (speed[many][both] + s) / 2 : s;
     return ok;
 }
 
-// What has no GPU kernels, or NULL: the architectures of src/arch, and the formats of iq.c. Such a model runs on the CPU
+// What has no GPU kernels, or NULL: the architectures of src/arch. Such a model runs on the CPU
 const char *model_gpu_lacks(const engine *e) {
     static char name[80];
     const model *m = e->arch;
     if (m->ext) { snprintf(name, sizeof name, "%s models", m->arch_name); return name; }
-    #define NONE(t) ((t) == TYPE_IQ2_XXS || (t) == TYPE_IQ2_XS || (t) == TYPE_IQ2_S)
-    if (NONE(e->out_type)) return "IQ2 weights";
-    for (int64_t l = 0; l < e->n_layer; l++) for (int i = 0; i < 9; i++) if (NONE(m->layers[l].types[i])) return "IQ2 weights";
-    #undef NONE
     return NULL;
 }
 
@@ -485,14 +494,17 @@ static void *make_kernels(void *arg) {
             int t = tiles ? TYPE_B8 : ml->types[i];
             if (t == TYPE_BP4) has_bp4 = 1;
             ADD(P_MM + t); ADD(P_MM16 + t);
+            if (MM64_FORMATS >> t & 1) ADD(P_MM64 + t);
             ADD(P_MV + t);
         }
         if (tiles || ml->types[MB_GATE] == ml->types[MB_UP])
             ADD((m->act == ACT_GEGLU ? P_GELU : P_SILU) + (tiles ? TYPE_B8 : ml->types[MB_GATE]));
         if (ml->kind != LAYER_ATTN) continue;
-        int64_t wide = ml->head <= 128 ? 1 : ml->head <= 256 ? 2 : 4, cap = m->attn_cap != 0, own = ml->head & (ml->head - 1) ? 0 : ml->head / 16 & 60;
-        ADD(P_ATTEND_PROMPT + own + cap);
-        ADD((cap ? P_ATTEND_CAP : P_ATTEND) + 4 * wide + 1);
+        int64_t wide = ml->head <= 128 ? 1 : ml->head <= 256 ? 2 : 4, cap = m->attn_cap != 0;
+        ADD(P_ATTEND_PROMPT + ml->head / 16 + cap);
+        int64_t one = (cap ? P_ATTEND_CAP : P_ATTEND) + 4 * wide, share = ml->n_head / ml->n_kv;    // heads together: u_attend
+        if (share < 3 || ml->head > 128) ADD(one + 1); else ADD(one + 2);
+        if (share >= 3 && ml->head <= 128 && e->n_ctx >= 2048) ADD(one + 4);
         if (tiles) { ADD((wide == 1 ? P_PROJECT1 : wide == 2 ? P_PROJECT2 : P_PROJECT4) + TYPE_B8); ADD(P_RESIDUAL + TYPE_B8); }
     }
     if (has_bp4 && !tiles) {
@@ -567,7 +579,8 @@ int64_t model_forward_gpu_direct(engine *e, const int32_t *tokens, int64_t n, in
     if (!direct) direct = screen_direct(e);
     direct->rank = fix->rank;
     e->fix = direct;
-    int64_t ok = model_forward_gpu(e, tokens, n, pos, WANT_DIRECT);
+    int64_t ok = (n >= 32) ? model_forward_both(e, tokens, n, pos, WANT_DIRECT)
+                           : model_forward_gpu(e, tokens, n, pos, WANT_DIRECT);
     e->fix = fix;
     screen_urgent = 1;
     return ok;

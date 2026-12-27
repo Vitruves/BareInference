@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // The two containers that PyTorch and MLX models come in. Both stay mapped: a tensor is a name, a shape and an address.
 // A .bin file is a zip of raw numbers and a pickle, a small program that says what they are. It is read here as data:
 // tensors, dictionaries and numbers are understood, everything else is a value without meaning, and nothing is run.

@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // A forward pass on the GPU, encoded in ARM64 assembly (objc_msgSend, no Objective-C).
 //   Mode 0: weights in the mapped file, any format, any architecture.
 //   Mode 1 (Qwen3 with Q8_0 or B8 weights) and mode 2 (Gemma 4 E2B with Q8_0): the matrices are copied into tiles of 32 rows (B8),
@@ -684,7 +688,7 @@ begin_sub_enc:
     mov     x4, #3                          // MTLResourceUsageRead | MTLResourceUsageWrite
     MSG     S_USE
 3:  mov     x0, x20
-    mov     x2, #4096                       // unpacked tile of mm / mm_q4 / mm_q8
+    mov     x2, #8192                       // double-buffered 2x4KB sa for mm + 4x2KB sa for multi-SG mm_few
     mov     x3, #0
     MSG     S_SETMEM
     ldp     x29, x30, [sp], #288
@@ -794,7 +798,7 @@ residual_exact:                             // not the draft's
 // eq when the rows of a format lie one after the other, ne for tiles of 32 rows: B4 to VQ3, but for MXFP4 in their midst
 .macro ROWS_APART type, tmp
     sub     \tmp, \type, #TYPE_B4
-    cmp     \tmp, #(TYPE_VQ3 - TYPE_B4)
+    cmp     \tmp, #(TYPE_B12 - TYPE_B4)
     ccmp    \tmp, #(TYPE_MXFP4 - TYPE_B4), #4, ls
 .endm
 
@@ -830,6 +834,17 @@ residual_exact:                             // not the draft's
 90\@:
 .endm
 
+// The arguments of a product move on by x9 tokens. Changes x10-x13
+.macro SKIP_TOKENS
+    ldp     w10, w11, [x19, #(G_INTS + 4)]  // strides of h in halves, of out in floats
+    ldp     x12, x13, [x19, #(G_ARGS + 8)]
+    mul     x10, x10, x9
+    mul     x11, x11, x9
+    add     x12, x12, x10, lsl #1
+    add     x13, x13, x11, lsl #2
+    stp     x12, x13, [x19, #(G_ARGS + 8)]
+.endm
+
 // A matrix of the layer times h: x0 = W, x1 = columns, x2 = rows, x3 = out, x4 = stride of out, w5 = which one (MB_*)
 .p2align 4
 layer_product:
@@ -863,9 +878,12 @@ product:
     lsr     x1, x1, #2
     mov     x3, #64
     b.eq    1f
-    add     x1, x2, #31                     // a tile per 4 SIMD groups
+    add     x1, x2, #31                     // a tile per 4 (or 8 when cols >= 1024) SIMD groups
     lsr     x1, x1, #5
+    cmp     x12, #32                        // x12 = cols / 32 >= 32 -> nb128 >= 8 -> all 8 SGs busy!
     mov     x3, #128
+    mov     x10, #256
+    csel    x3, x10, x3, hs
 1:  mov     x2, #1
     b       _metal_dispatch
 2:  cmp     x23, #8
@@ -901,13 +919,29 @@ product:
     mov     x2, #1
     mov     x3, #32
     b       _metal_dispatch
-4:  // whole tiles of 32 tokens, then one of 16 if that is enough for the others
-    stp     x29, x30, [sp, #-32]!
+4:  // whole tiles of 64 tokens for some formats, of 32, then one of 16 if that is enough for the others
+    stp     x29, x30, [sp, #-48]!
     mov     x29, sp
     add     x1, x2, #63
     lsr     x1, x1, #6
     stp     x1, x5, [sp, #16]
-    and     x9, x23, #31
+    str     x23, [sp, #32]
+    lsr     x2, x23, #6
+    cbz     x2, 45f
+    mov     x9, #(MM64_FORMATS & 0xffff)
+    movk    x9, #(MM64_FORMATS >> 16 & 0xffff), lsl #16
+    movk    x9, #(MM64_FORMATS >> 32), lsl #32
+    lsr     x9, x9, x5
+    tbz     x9, #0, 45f
+    add     x0, x5, #P_MM64
+    mov     x3, #128
+    bl      _metal_dispatch
+    and     x9, x23, #~63
+    SKIP_TOKENS
+    ands    x23, x23, #63
+    b.eq    6f
+    ldp     x1, x5, [sp, #16]
+45: and     x9, x23, #31
     sub     x9, x9, #1
     cmp     x9, #16
     add     x2, x23, #31
@@ -922,19 +956,14 @@ product:
     cmp     x9, #16
     b.hs    6f
     and     x9, x23, #~31
-    ldp     w10, w11, [x19, #(G_INTS + 4)]  // strides of h in halves, of out in floats
-    ldp     x12, x13, [x19, #(G_ARGS + 8)]
-    mul     x10, x10, x9
-    mul     x11, x11, x9
-    add     x12, x12, x10, lsl #1
-    add     x13, x13, x11, lsl #2
-    stp     x12, x13, [x19, #(G_ARGS + 8)]
+    SKIP_TOKENS
 5:  ldp     x1, x0, [sp, #16]
     add     x0, x0, #P_MM16
     mov     x2, #1
     mov     x3, #64
     bl      _metal_dispatch
-6:  ldp     x29, x30, [sp], #32
+6:  ldr     x23, [sp, #32]
+    ldp     x29, x30, [sp], #48
     ret
 
 // The layers go on with the last token alone. Changes x9-x12, x23 (tokens), x24 (position).
@@ -1081,21 +1110,27 @@ u_attend:
     udiv    x12, x2, x13                    // heads per kv head
     cmp     x23, #1
     b.ne    1f
-    // One token. Heads that share keys share the reading of them, up to 4 (2 beyond 256 values), once the cache is long.
+    // One token. GM of the heads that share keys may share the reading of them. Measured: 3 or more heads of up to 128 values
+    // go best by 2, by 4 from 2048 keys on; others alone, by 2 from 4096 keys on, and alone always beyond 256 values.
     stp     w11, w12, [x19, #(G_INTS + 8)]
     add     x9, x24, #1
     cmp     x9, x10
     csel    x9, x9, x10, lo                 // keys
-    cmp     x11, #256
-    mov     x14, #4
-    mov     x15, #2
-    csel    x14, x15, x14, hi
+    mov     x0, #2
+    mov     x1, #4
+    cmp     x9, #2048
+    csel    x14, x1, x0, hs
+    cmp     x9, #4096
+    cset    x15, hs
     cmp     x12, #2
-    csel    x14, x15, x14, eq
-    mov     x17, #1024
-    cmp     x12, #1
-    ccmp    x9, x17, #0, ne
-    csinc   x14, x14, xzr, hs               // GM
+    csel    x15, x15, xzr, hs
+    cmp     x11, #256
+    csel    x15, x15, xzr, ls
+    add     x15, x15, #1
+    mov     x0, #128
+    cmp     x12, #3
+    ccmp    x11, x0, #2, hs
+    csel    x14, x14, x15, ls               // GM
     add     x1, x12, x14
     sub     x1, x1, #1
     udiv    x1, x1, x14                     // groups per kv head
@@ -1113,10 +1148,20 @@ u_attend:
     stp     x2, x17, [sp, #16]
     mul     x1, x1, x17
     mov     x2, x13
-    cmp     x17, #1
+    // Scale TG size smoothly with len (avoid 512t reduction overhead on short prompts!)
     mov     x3, #512
-    mov     x9, #256
-    csel    x3, x3, x9, eq
+    mov     x10, #256
+    cmp     x9, #256
+    csel    x3, x10, x3, ls
+    mov     x10, #128
+    cmp     x9, #128
+    csel    x3, x10, x3, ls
+    mov     x10, #64
+    cmp     x9, #64
+    csel    x3, x10, x3, ls
+    mov     x10, #256
+    cmp     x17, #1
+    csel    x3, x3, x10, eq
     add     x9, x11, #127
     lsr     x9, x9, #7                      // 4-vectors per lane: 1, 2 or 4
     cmp     x9, #3
@@ -1144,17 +1189,19 @@ u_attend:
     stp     w14, w12, [x19, #(G_INTS + 8)]
     ldr     x15, [x22, #E_WIDTH]
     stp     w15, w10, [x19, #(G_INTS + 16)]
-    sub     x9, x11, #1                     // heads of 64, 128, 256 and 512 values have a kernel of their own: + 4, 8, 16, 32
-    tst     x11, x9
-    ubfx    x9, x11, #6, #4
-    lsl     x9, x9, #2
-    csel    x9, x9, xzr, eq
+    lsr     x9, x11, #4                     // the kernel for heads of this size: + H / 16
     add     x0, x9, #P_ATTEND_PROMPT
     cmp     w16, #0
     cinc    x0, x0, ne
-    add     x1, x23, #7
-    lsr     x1, x1, #3
-    mov     x3, #128
+    add     x1, x23, #15                    // 16 tokens each
+    lsr     x1, x1, #4
+    mov     x3, #32                         // SIMD groups that share a head: 1, 2 beyond 32 values, 4 beyond 160
+    mov     x9, #64
+    cmp     x11, #32
+    csel    x3, x3, x9, ls
+    mov     x9, #128
+    cmp     x11, #160
+    csel    x3, x3, x9, ls
     bl      _metal_dispatch
     b       4b
 
@@ -1625,7 +1672,11 @@ gpu_gdn:
     stp     w9, w10, [x19, #G_INTS]
     ldr     x11, [x28, #M_GDN_KH]
     lsl     w11, w11, #1
-    str     w11, [x19, #(G_INTS + 8)]
+    // Fuse convolve_keep in-place when n==1 and untraced (saves 24 dispatches/tok + 3 loads/ch!)
+    cmp     x23, #1
+    ccmp    x14, #0, #0, eq
+    cset    w16, eq
+    stp     w11, w16, [x19, #(G_INTS + 8)]
     mov     x0, #P_CONVOLVE
     mov     x1, x23
     lsr     x2, x10, #7
@@ -1694,11 +1745,15 @@ gpu_gdn:
     mov     x2, #(GDN_DIM / 4)
     mov     x3, #32
     bl      _metal_dispatch
+    // Skip convolve_keep when already fused into convolve (n==1 and untraced)
+    ldr     x14, [x19, #GX_GDN_TRC_ON]
+    cmp     x23, #1
+    ccmp    x14, #0, #0, eq
+    b.eq    3495f
     ldr     x9, [x19, #G_AG]
     ldr     x10, [sp, #48]                  // conv_gpu
     stp     x9, x10, [x19, #G_ARGS]         // p0 = G_AG, p1 = conv_gpu
     mov     x11, #0
-    ldr     x14, [x19, #GX_GDN_TRC_ON]
     cbz     x14, 349f
     ldr     x12, [x19, #GX_CONV]
     sub     x13, x10, x12                   // conv byte offset
@@ -1714,7 +1769,7 @@ gpu_gdn:
     mov     x2, #1
     mov     x3, #32
     bl      _metal_dispatch
-    bl      _metal_fence
+3495:bl      _metal_fence
 
     END_IF_NONE gen_done
     // gate35 + ssm_out
@@ -2128,6 +2183,7 @@ gen_done:
     b.hi    gen_wait
     // Batched screen2_b / screen4_b for ALL n (<= 16) verify tokens (1 or 2 dispatches of <= 8 tokens)
     ldr     x9, [x19, #G_SCREENG]
+    cbz     x9, gen_wait
     ldr     x10, [x19, #GX_XG]
     stp     x9, x10, [x19, #G_ARGS]
     ldr     x9, [x19, #GX_SCR_GPU]

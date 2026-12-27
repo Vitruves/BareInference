@@ -1,10 +1,16 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Qwen4: four residual streams, each block reads a mix that is gated for every channel. Delta nets, every few layers attention
 // that reads the best blocks of 4 tokens, experts, and in one layer a memory of the last three tokens.
+#include <stdlib.h>
 #include "hc.h"
 #include "engram.h"
 #include "indexer.h"
 #include "moe.h"
 #include "recur.h"
+#include "../gpu/experts.h"
 
 typedef struct {
     hclow attn_hc, ffn_hc;
@@ -29,12 +35,83 @@ typedef struct {
     int64_t taps, ring;
     float *ring_x, *key_buf, *value_buf;    // [ring][xs]: what the convolution over tokens reads
     picks p;
+    layer next; hclow next_head; mat eh;    // the head that guesses a token more, if the file has one
+    const float *e_norm, *h_norm; float *eh_in, *eh_out, *rows;     // [MAX_BATCH][2 n_embd], [MAX_BATCH][n_embd]; [MTP_LAG + a->batch + MTP_LAG][xs]: h.x is in there
     float *rope, *cur, *y;                  // cur, y [a->batch][n_embd]
     float *q, *q2, *k, *v, *iq, *ik, *g, *u;
-    int64_t idx_heads, idx_dim;
+    int64_t idx_heads, idx_dim, max_used;
 } qwen4;
 
 enum { LONG = 2048, PART = 640 };           // tokens of a pass; counters of a part of it
+
+static void load_layer(arch *a, qwen4 *d, layer *l, int64_t i, int64_t rank, int memory) {
+    int64_t w = a->n_embd, hd = a->head, qd = a->n_head * hd, kd = a->n_kv * hd;
+    l->attn_hc = a_hcl_gate(a, &d->h, i, "blk.%lld.hc_attn", rank);
+    l->ffn_hc = a_hcl_gate(a, &d->h, i, "blk.%lld.hc_ffn", rank);
+    l->linear = a_int_at(a, "attention.recurrent_layers", i, 0);
+    l->module = memory ? a_engram_module(&d->e, i) : -1;
+    if (l->linear) { gdn_load(a, &l->g, i, &d->r); l->g.sigmoid = 1; }
+    else {
+        l->q = a_mat(a, i, "blk.%lld.attn_q.weight", w, 2 * qd, 1);
+        l->k = a_mat(a, i, "blk.%lld.attn_k.weight", w, kd, 1);
+        l->v = a_mat(a, i, "blk.%lld.attn_v.weight", w, kd, 1);
+        l->o = a_mat(a, i, "blk.%lld.attn_output.weight", qd, w, 1);
+        l->qb = a_vec(a, i, "blk.%lld.attn_q.bias", 2 * qd, 0); l->kb = a_vec(a, i, "blk.%lld.attn_k.bias", kd, 0);
+        l->vb = a_vec(a, i, "blk.%lld.attn_v.bias", kd, 0);
+        l->q_norm = a_vec(a, i, "blk.%lld.attn_q_norm.weight", hd, 1); l->k_norm = a_vec(a, i, "blk.%lld.attn_k_norm.weight", hd, 1);
+        a_kv(a, &l->kv, hd, hd, a->n_kv, 0);
+        l->ratio = a_int_at(a, "attention.compress_ratios", i, 0);
+        if (l->ratio > 0) {
+            l->x = (indexer){.heads = d->idx_heads, .dim = d->idx_dim, .pool = l->ratio, .top = a_int(a, "attention.indexer.top_k", 0) / l->ratio};
+            a_picks(a, &l->x, &d->p);
+            l->iq = a_mat(a, i, "blk.%lld.indexer.q_proj.weight", w, d->idx_heads * d->idx_dim, 1);
+            l->ik = a_mat(a, i, "blk.%lld.indexer.k_proj.weight", w, d->idx_dim, 1);
+            l->iq_norm = a_vec(a, i, "blk.%lld.indexer.q_norm.weight", d->idx_dim, 1);
+            l->ik_norm = a_vec(a, i, "blk.%lld.indexer.k_norm.weight", d->idx_dim, 1);
+            l->raw = a_alloc((size_t)(a->n_ctx * d->idx_dim) * 2);
+            l->x.key = a_alloc((size_t)((a->n_ctx / l->ratio + 1) * d->idx_dim) * 2);
+        }
+    }
+    if (a_tensor(a, i, "blk.%lld.ffn_gate_inp.weight")) {
+        a_moe_load(a, &l->moe, i);
+        l->moe.gating = MOE_SOFTMAX; l->moe.norm = 1;
+    } else {
+        l->gate = a_mat(a, i, "blk.%lld.ffn_gate.weight", w, a->n_ff, 1);
+        l->up = a_mat(a, i, "blk.%lld.ffn_up.weight", w, a->n_ff, 1);
+        l->down = a_mat(a, i, "blk.%lld.ffn_down.weight", a->n_ff, w, 1);
+    }
+    if (l->module >= 0) {
+        d->key = a_mat(a, i, "blk.%lld.ple_key.weight", d->e.heads * d->e.dim, d->h.xs, 1);
+        d->value = a_mat(a, i, "blk.%lld.ple_value.weight", d->e.heads * d->e.dim, w, 1);
+        d->key_norm = a_vec(a, i, "blk.%lld.ple_norm_key.weight", d->h.xs, 1);
+        d->query_norm = a_vec(a, i, "blk.%lld.ple_norm_query.weight", d->h.xs, 1);
+        d->conv_norm = a_vec(a, i, "blk.%lld.ple_norm_conv.weight", d->h.xs, 1);
+        d->taps = a_int(a, "ple.conv_kernel", 0);
+        const float *c = a_vec(a, i, "blk.%lld.ple_conv1d.weight", d->taps * d->h.xs, 1);
+        float *t = a_alloc((size_t)(d->taps * d->h.xs) * 4);
+        for (int64_t j = 0; j < d->h.xs; j++) for (int64_t k = 0; k < d->taps; k++) t[k * d->h.xs + j] = c[j * d->taps + k];
+        d->conv = t;
+        d->ring = (d->taps - 1) * d->e.grams + MAX_BATCH;
+        d->ring_x = a_alloc((size_t)(d->ring * d->h.xs) * 4);
+        d->key_buf = a_batch(a, d->h.xs); d->value_buf = a_batch(a, w);
+    }
+}
+static void load_mtp(arch *a, qwen4 *d, int64_t rank) {
+    int64_t i = a->n_layer, w = a->n_embd, xs = d->h.xs;
+    if (!a_tensor(a, i, "blk.%lld.nextn.eh_proj.weight") || a_int_at(a, "attention.recurrent_layers", i, 0)) return;
+    load_layer(a, d, &d->next, i, rank, 0);
+    d->next.moe.decode_only = 1;
+    d->next_head = a_hcl_gate(a, &d->h, i, "blk.%lld.nextn.hc_head", rank);
+    d->eh = a_mat(a, i, "blk.%lld.nextn.eh_proj.weight", 2 * w, w, 1);
+    d->e_norm = a_vec(a, i, "blk.%lld.nextn.enorm.weight", w, 1); d->h_norm = a_vec(a, i, "blk.%lld.nextn.hnorm.weight", xs, 1);
+    d->eh_in = a_batch(a, 2 * w); d->eh_out = a_batch(a, w);
+    d->rows = a_alloc((size_t)((a->batch + 2 * MTP_LAG) * xs) * 4);
+    d->h.x = d->rows + MTP_LAG * xs;
+    a->mtp.text = a_alloc((size_t)(a->n_ctx + 1) * 4);
+    a->mtp.has = a->mtp.way = a->mtp.best = 1;
+    a->mtp.right = 0.7f; a->mtp.left = 16;   // the first guesses, before arch_step compares
+    for (int i = 0; i < MT_LEVELS; i++) a->mtp.rate[i] = ((float)i + 0.5f) / MT_LEVELS;
+}
 
 static void load(arch *a) {
     qwen4 *d = a->priv = a_alloc(sizeof *d);
@@ -48,58 +125,12 @@ static void load(arch *a) {
     int memory = a_engram_init(a, &d->e, ENGRAM_EOS), any = 0;
     if (memory && d->e.modules != 1) bare_fail("%lld layers with n-gram memory: only one is supported", d->e.modules, 0);
     for (int64_t i = 0; i < a->n_layer; i++) {
-        layer *l = &d->l[i];
-        l->attn_hc = a_hcl_gate(a, &d->h, i, "blk.%lld.hc_attn", rank);
-        l->ffn_hc = a_hcl_gate(a, &d->h, i, "blk.%lld.hc_ffn", rank);
-        l->linear = a_int_at(a, "attention.recurrent_layers", i, 0);
-        l->module = memory ? a_engram_module(&d->e, i) : -1;
-        if (l->linear) { gdn_load(a, &l->g, i, &d->r); l->g.sigmoid = 1; }
-        else {
-            any = 1;
-            l->q = a_mat(a, i, "blk.%lld.attn_q.weight", w, 2 * qd, 1);
-            l->k = a_mat(a, i, "blk.%lld.attn_k.weight", w, kd, 1);
-            l->v = a_mat(a, i, "blk.%lld.attn_v.weight", w, kd, 1);
-            l->o = a_mat(a, i, "blk.%lld.attn_output.weight", qd, w, 1);
-            l->qb = a_vec(a, i, "blk.%lld.attn_q.bias", 2 * qd, 0); l->kb = a_vec(a, i, "blk.%lld.attn_k.bias", kd, 0);
-            l->vb = a_vec(a, i, "blk.%lld.attn_v.bias", kd, 0);
-            l->q_norm = a_vec(a, i, "blk.%lld.attn_q_norm.weight", hd, 1); l->k_norm = a_vec(a, i, "blk.%lld.attn_k_norm.weight", hd, 1);
-            a_kv(a, &l->kv, hd, hd, a->n_kv, 0);
-            l->ratio = a_int_at(a, "attention.compress_ratios", i, 0);
-            if (l->ratio > 0) {
-                l->x = (indexer){.heads = d->idx_heads, .dim = d->idx_dim, .pool = l->ratio, .top = a_int(a, "attention.indexer.top_k", 0) / l->ratio};
-                a_picks(a, &l->x, &d->p);
-                l->iq = a_mat(a, i, "blk.%lld.indexer.q_proj.weight", w, d->idx_heads * d->idx_dim, 1);
-                l->ik = a_mat(a, i, "blk.%lld.indexer.k_proj.weight", w, d->idx_dim, 1);
-                l->iq_norm = a_vec(a, i, "blk.%lld.indexer.q_norm.weight", d->idx_dim, 1);
-                l->ik_norm = a_vec(a, i, "blk.%lld.indexer.k_norm.weight", d->idx_dim, 1);
-                l->raw = a_alloc((size_t)(a->n_ctx * d->idx_dim) * 2);
-                l->x.key = a_alloc((size_t)((a->n_ctx / l->ratio + 1) * d->idx_dim) * 2);
-            }
-        }
-        if (a_tensor(a, i, "blk.%lld.ffn_gate_inp.weight")) {
-            a_moe_load(a, &l->moe, i);
-            l->moe.gating = MOE_SOFTMAX; l->moe.norm = 1;
-        } else {
-            l->gate = a_mat(a, i, "blk.%lld.ffn_gate.weight", w, a->n_ff, 1);
-            l->up = a_mat(a, i, "blk.%lld.ffn_up.weight", w, a->n_ff, 1);
-            l->down = a_mat(a, i, "blk.%lld.ffn_down.weight", a->n_ff, w, 1);
-        }
-        if (l->module >= 0) {
-            d->key = a_mat(a, i, "blk.%lld.ple_key.weight", d->e.heads * d->e.dim, d->h.xs, 1);
-            d->value = a_mat(a, i, "blk.%lld.ple_value.weight", d->e.heads * d->e.dim, w, 1);
-            d->key_norm = a_vec(a, i, "blk.%lld.ple_norm_key.weight", d->h.xs, 1);
-            d->query_norm = a_vec(a, i, "blk.%lld.ple_norm_query.weight", d->h.xs, 1);
-            d->conv_norm = a_vec(a, i, "blk.%lld.ple_norm_conv.weight", d->h.xs, 1);
-            d->taps = a_int(a, "ple.conv_kernel", 0);
-            const float *c = a_vec(a, i, "blk.%lld.ple_conv1d.weight", d->taps * d->h.xs, 1);
-            float *t = a_alloc((size_t)(d->taps * d->h.xs) * 4);
-            for (int64_t j = 0; j < d->h.xs; j++) for (int64_t k = 0; k < d->taps; k++) t[k * d->h.xs + j] = c[j * d->taps + k];
-            d->conv = t;
-            d->ring = (d->taps - 1) * d->e.grams + MAX_BATCH;
-            d->ring_x = a_alloc((size_t)(d->ring * d->h.xs) * 4);
-            d->key_buf = a_batch(a, d->h.xs); d->value_buf = a_batch(a, w);
-        }
+        load_layer(a, d, &d->l[i], i, rank, memory);
+        if (d->l[i].moe.used > d->max_used) d->max_used = d->l[i].moe.used;
+        any |= !d->l[i].linear;
     }
+    if (model_mtp) load_mtp(a, d, rank);
+    if (a->mtp.has) for (int64_t i = 0; i < a->n_layer; i++) if (d->l[i].linear) gdn_guesses(&d->l[i].g);
     if (d->e.table.w && !d->key.w) bare_fail("the layer of the n-gram memory is outside of the model", 0, 0);
     rbuf_alloc(&d->r);
     rope_scale s = a_rope_scale(a);
@@ -113,7 +144,7 @@ static void load(arch *a) {
     }
     if (a->n_ff) { d->g = a_batch(a, a->n_ff); d->u = a_batch(a, a->n_ff); }
     a->recurrent = 1;
-    if (a->stages < a->n_layer * 128 + 64) a->stages = a->n_layer * 128 + 64;
+    if (a->stages < a->n_layer * 128 + 256 + 2 * PART) a->stages = a->n_layer * 128 + 256 + 2 * PART;     // a few layers need the two sets of a long pass as well
 }
 static void reset(arch *a) {
     qwen4 *d = a->priv;
@@ -182,6 +213,7 @@ static void attention(actx *c, qwen4 *d, const layer *l, const float *x, float *
         if (blocks) a_for(c, blocks, block_job, &g);
         picked = a_pick(c, &l->x, &d->p, d->iq, is, NULL, 0, 1.0f / sqrtf((float)d->idx_dim));
     }
+    a_ahead(c, &l->o);
     a_attend(c, &(aattn){.kv = &l->kv, .n_head = a->n_head, .q = d->q2, .qs = os, .k = d->k, .v = d->v, .ks = ks, .vs = ks, .rope = d->rope, .rot = a->rot,
                          .out = d->q2, .os = os, .first = split_job, .arg = &g,
                          .run = picked ? d->p.run : NULL, .runs = d->p.runs, .rs = d->p.rs});
@@ -239,22 +271,37 @@ static void glu_job(actx *c, int64_t t, void *p) {
 
 // The experts take all tokens of a pass at once: each one is read and unpacked for all that chose it. What comes before them takes
 // MAX_BATCH at a time, which is what the matrix unit and its buffers are made for.
+static uint64_t prof_hc, prof_gdn, prof_attn, prof_moe, prof_out, prof_head, prof_steps;
+__attribute__((destructor)) static void dump_q4_prof(void) {
+    if (!prof_steps || !getenv("BARE_PROF")) return;
+    double tick = (double)__builtin_arm_rsr64("cntfrq_el0") * 1e-3 * (double)prof_steps;
+    fprintf(stderr, "[q4prof | steps=%llu | hc=%.2f ms | gdn=%.2f ms | attn=%.2f ms | moe=%.2f ms | out=%.2f ms | head=%.2f ms]\n",
+            (unsigned long long)prof_steps, prof_hc / tick, prof_gdn / tick, prof_attn / tick, prof_moe / tick, prof_out / tick, prof_head / tick);
+}
+
 static void before_experts(actx *c, qwen4 *d, int64_t i, hcs *h, float *cur, float *y) {
     arch *a = c->a;
     layer *l = &d->l[i];
     int64_t w = a->n_embd;
+    uint64_t t0 = !c->tid && c->n <= 2 ? __builtin_arm_rsr64("cntvct_el0") : 0, t1;
     if (i) a_hcl_post(c, h, y, l->module >= 0 ? NULL : &l->attn_hc);    // the end of the layer before
     else if (l->module < 0) a_hcl_norm(c, h, &l->attn_hc);
     if (l->module >= 0) { memory(c, d, l, h); a_hcl_norm(c, h, &l->attn_hc); }
     a_hcl_pre(c, h, &l->attn_hc, cur);
+    if (t0) { t1 = __builtin_arm_rsr64("cntvct_el0"); prof_hc += t1 - t0; t0 = t1; }
     if (l->linear) {
         a_prep(c, cur, w, w);
         gdn_in(c, &l->g, &d->r);
         a_barrier(c);
         gdn_out(c, &l->g, &d->r, y);
-    } else attention(c, d, l, cur, y);
+        if (t0) { t1 = __builtin_arm_rsr64("cntvct_el0"); prof_gdn += t1 - t0; t0 = t1; }
+    } else {
+        attention(c, d, l, cur, y);
+        if (t0) { t1 = __builtin_arm_rsr64("cntvct_el0"); prof_attn += t1 - t0; t0 = t1; }
+    }
     a_hcl_post(c, h, y, &l->ffn_hc);
     a_hcl_pre(c, h, &l->ffn_hc, cur);
+    if (t0) prof_hc += __builtin_arm_rsr64("cntvct_el0") - t0;
     if (l->moe.n_exp) return;
     int64_t fs = A_STRIDE(a->n_ff);
     a_prep(c, cur, w, w);
@@ -264,23 +311,139 @@ static void before_experts(actx *c, qwen4 *d, int64_t i, hcs *h, float *cur, flo
     a_mulp(c, &l->down, y, w);
     a_barrier(c);
 }
+// ---- the head that guesses. Its entry t takes the streams after token t and token t + 1, and guesses token t + 2: a layer like the
+// others with keys and values of its own. Only the last entry needs more than those.
+static void text_job(actx *c, int64_t j, void *p) {
+    arch *a = c->a;
+    (void)j; (void)p;
+    memcpy(a->mtp.text + c->pos, c->e->tokens, (size_t)c->n * 4);
+}
+static void lag_job(actx *c, int64_t j, void *p) {          // what the head has not read goes in front of the rows of this pass
+    const qwen4 *d = p;
+    arch *a = c->a;
+    int64_t xs = d->h.xs;
+    (void)j;
+    memmove(d->rows + (MTP_LAG - a->mtp.lag) * xs, d->rows + (MTP_LAG + a->mtp.from - a->mtp.base) * xs, (size_t)(a->mtp.lag * xs) * 4);
+    a->mtp.base = c->pos;
+}
+static void eh_job(actx *c, int64_t t, void *p) {
+    const qwen4 *d = ((arg *)p)->d;
+    const hcs *h = ((arg *)p)->h;
+    int64_t w = c->a->n_embd;
+    float *in = d->eh_in + t * h->hc * 2 * w, *x = h->x + t * h->xs;
+    bare_embed_row(c->e, c->a->mtp.text[c->pos + t + 1], in);
+    k_rmsnorm_eps(in, in, d->e_norm, (size_t)w, c->a->eps);
+    k_rmsnorm_eps(x, x, d->h_norm, (size_t)h->xs, c->a->eps);
+    for (int64_t s = 0; s < h->hc; s++) { if (s) memcpy(in + 2 * s * w, in, (size_t)w * 4); memcpy(in + (2 * s + 1) * w, x + s * w, (size_t)w * 4); }
+}
+static void keys_job(actx *c, int64_t t, void *p) {
+    qwen4 *d = ((arg *)p)->d;
+    const layer *l = ((arg *)p)->l;
+    arch *a = c->a;
+    float *k = d->k + t * A_STRIDE(a->n_kv * a->head);
+    if (l->kb) k_add(k, l->kb, (size_t)(a->n_kv * a->head));
+    if (l->vb) k_add(d->v + t * A_STRIDE(a->n_kv * a->head), l->vb, (size_t)(a->n_kv * a->head));
+    for (int64_t h = 0; h < a->n_kv; h++) k_rmsnorm_eps(k + h * a->head, k + h * a->head, l->k_norm, (size_t)a->head, a->eps);
+    if (l->ratio) k_to_f16(l->raw + (c->pos + t) * d->idx_dim, d->ik + t * A_STRIDE(d->idx_dim), (size_t)d->idx_dim);
+}
+static void only_keys(actx *c, qwen4 *d, const layer *l, const float *x) {
+    int64_t w = c->a->n_embd, ks = A_STRIDE(c->a->n_kv * c->a->head);
+    arg g = {d, l, NULL};
+    a_prep(c, x, w, w);
+    a_mulp(c, &l->k, d->k, ks); a_mulp(c, &l->v, d->v, ks);
+    if (l->ratio) a_mulp(c, &l->ik, d->ik, A_STRIDE(d->idx_dim));
+    a_barrier(c);
+    a_attend(c, &(aattn){.kv = &l->kv, .n_head = c->a->n_head, .k = d->k, .v = d->v, .ks = ks, .vs = ks, .rope = d->rope, .rot = c->a->rot, .first = keys_job, .arg = &g});
+    int64_t blocks = l->ratio ? (c->pos + c->n) / l->ratio - c->pos / l->ratio : 0;
+    if (blocks) a_for(c, blocks, block_job, &g);
+}
+static void entries(actx *c, qwen4 *d, int64_t base, int64_t from, int64_t n, int64_t last, aturns *turns) {     // last: this many of them in full, 0 or 1
+    const layer *l = &d->next;
+    int64_t w = c->a->n_embd, xs = d->h.xs, most = MAX_BATCH / d->h.hc;
+    actx was = *c;
+    // After an accepted 2-token pass, MTP_HEAD has n == 2 && last == 1: batch both entries
+    // through eh (8 streams on AMX in 1 weight pass!) and paired attn_hc before splitting.
+    if (!turns && n == 2 && last == 1 && c->e->few) {
+        hcs h = d->h;
+        c->pos = from;
+        c->n = 2;
+        h.x = d->rows + (MTP_LAG + from - base) * xs;
+        a_for(c, 2, eh_job, &(arg){d, l, &h});
+        a_prep_n(c, 2 * h.hc, d->eh_in, 2 * w, 2 * w);
+        h.x = d->eh_out;
+        a_mulp_n(c, 2 * h.hc, &d->eh, h.x, w);
+        a_barrier(c);
+        a_hcl_norm(c, &h, &l->attn_hc);
+        a_hcl_pre(c, &h, &l->attn_hc, d->cur);
+        c->n = 1;
+        only_keys(c, d, l, d->cur);
+        c->pos = from + 1;
+        h.x = d->eh_out + xs;
+        h.g = d->h.g + h.gs;
+        attention(c, d, l, d->cur + w, d->y);
+        a_hcl_post(c, &h, d->y, &l->ffn_hc);
+        a_hcl_pre(c, &h, &l->ffn_hc, d->cur);
+        a_moe(c, &l->moe, d->cur, d->y);
+        a_hcl_post(c, &h, d->y, &d->next_head);
+        a_hcl_pre(c, &h, &d->next_head, c->a->x);
+        c->pos = was.pos; c->n = was.n;
+        return;
+    }
+    for (int64_t at = 0; at < n; at += c->n) {
+        int full = last && at == n - 1;
+        hcs h = d->h;
+        c->pos = from + at;
+        c->n = full ? 1 : n - last - at < most ? n - last - at : most;
+        h.x = d->rows + (MTP_LAG + c->pos - base) * xs;
+        if (turns) a_turn(c, turns);
+        a_for(c, c->n, eh_job, &(arg){d, l, &h});
+        a_prep_n(c, c->n * h.hc, d->eh_in, 2 * w, 2 * w);
+        h.x = d->eh_out;                    // its own streams: the kernels write 8 rows at a time
+        a_mulp_n(c, c->n * h.hc, &d->eh, h.x, w);
+        a_barrier(c);
+        a_hcl_norm(c, &h, &l->attn_hc);
+        a_hcl_pre(c, &h, &l->attn_hc, d->cur);
+        if (!full) { only_keys(c, d, l, d->cur); continue; }
+        attention(c, d, l, d->cur, d->y);
+        a_hcl_post(c, &h, d->y, &l->ffn_hc);
+        a_hcl_pre(c, &h, &l->ffn_hc, d->cur);
+        a_moe(c, &l->moe, d->cur, d->y);
+        a_hcl_post(c, &h, d->y, &d->next_head);
+        a_hcl_pre(c, &h, &d->next_head, c->a->x);
+    }
+    c->pos = was.pos; c->n = was.n;
+}
+
 static void pass(actx *c) {
     arch *a = c->a;
     qwen4 *d = a->priv;
     int64_t w = a->n_embd, n = c->n, pos = c->pos, step = MAX_BATCH;
     while (n > 1 && n % step == 1) step -= 8;               // a part of one token would be computed like the next token of an answer
     aturns turns;
+    int64_t mine = a->mtp.has ? a->mtp.n : 0, base = a->mtp.base, from = a->mtp.from;
+    if (a->mtp.now) {
+        uint64_t th = !c->tid ? __builtin_arm_rsr64("cntvct_el0") : 0;
+        entries(c, d, base, from, mine, c->want != WANT_NONE, NULL);
+        c->n = 1;
+        a_output(c);
+        if (th) prof_head += __builtin_arm_rsr64("cntvct_el0") - th;
+        return;
+    }
     if (n > step) a_turns(c, &turns, PART);
+    if (a->mtp.has) { a_for(c, 1, text_job, NULL); a_for(c, 1, lag_job, d); }
     if (d->e.table.w) a_engram_open(c, &d->e);
     a_hc_open(c, &d->h);
     // With the GPU: it has the experts of one half while the CPU is before the experts of the other
     int halves = n > step && d->l[0].moe.gpu;
+    // A small tail cannot hide the cost of reading an entire layer ahead.
+    // Send both parts together once every choice is known, still summing in rank order.
+    if (halves && d->l[0].moe.live && step == MAX_BATCH && n <= 2 * step && n * d->max_used <= GX_PAIRS) halves = 0;
     int64_t half = halves ? (n / step + 1) / 2 * step : n;
     for (int64_t i = 0; i <= a->n_layer; i++) for (int64_t begin = 0; begin < n; begin += half) {
         int64_t end = n - begin < half ? n : begin + half, from = begin;
         if (halves && i) { a_turn(c, &turns); a_moe_take(c); }
-        if (i == a->n_layer && c->e->want == WANT_NONE) continue;
-        if (i == a->n_layer && c->e->want != WANT_HIDDEN && from < (n - 1) / step * step) from = (n - 1) / step * step;        // the output only needs the last part
+        if (i == a->n_layer && c->want == WANT_NONE) continue;
+        if (i == a->n_layer && c->want != WANT_HIDDEN && from < (n - 1) / step * step) from = (n - 1) / step * step;        // the output only needs the last part
         for (int64_t at = from; at < end; at += step) {
             hcs h = d->h;
             h.x += at * h.xs; h.ss += at; h.g += at * h.gs;
@@ -293,10 +456,15 @@ static void pass(actx *c) {
         c->pos = pos; c->n = end - begin;
         if (i < a->n_layer && d->l[i].moe.n_exp) {
             if (n > step) a_turn(c, &turns);
+            uint64_t tm = !c->tid && n <= 2 ? __builtin_arm_rsr64("cntvct_el0") : 0;
             if (halves) a_moe_send(c, &d->l[i].moe, begin, end == n, d->cur, d->y); else a_moe(c, &d->l[i].moe, d->cur, d->y);
+            if (tm) prof_moe += __builtin_arm_rsr64("cntvct_el0") - tm;
         }
         c->n = n;
     }
+    if (mine) entries(c, d, pos, from, mine, 0, n > step ? &turns : NULL);
+    uint64_t to = !c->tid && n <= 2 ? __builtin_arm_rsr64("cntvct_el0") : 0;
     a_output(c);
+    if (to) { prof_out += __builtin_arm_rsr64("cntvct_el0") - to; prof_steps++; }
 }
 const archdef arch_qwen4 = {" qwen4exp ", load, pass, reset};

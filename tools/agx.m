@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Patches hand-written Apple M3 GPU machine-code kernels (.agx.S) into a Metal binary archive:
 //   agx build/gpu.metallib build/gpu.archive
 //
@@ -50,6 +54,28 @@ static MTLComputePipelineDescriptor *make_desc(id<MTLLibrary> lib, int k) {
     return desc;
 }
 
+// metal-tt builds native compute pipelines offline. Take the expert formats
+// from the actual library so new formats don't require a second list here.
+static int plan(NSString *library, NSString *path, BOOL all) {
+    NSError *err = nil;
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:library] error:&err];
+    if (!lib) return fail("cannot load metallib", err);
+    NSMutableArray *pipes = [NSMutableArray array];
+    for (NSString *name in lib.functionNames) {
+        BOOL include = all || [name hasPrefix:@"experts_"] || [name hasPrefix:@"glu_"] || [name hasPrefix:@"glu16_"]
+                    || [name hasPrefix:@"down_"] || [name hasPrefix:@"down16_"];
+        for (int k = 0; k < KERNELS; k++) include |= [name isEqualToString:kernels[k].name];
+        if (include) [pipes addObject:@{@"compute_function": [@"alias:bare#" stringByAppendingString:name]}];
+    }
+    NSDictionary *script = @{@"version": @{@"major": @0, @"minor": @3, @"sub_minor": @0},
+                             @"libraries": @{@"paths": @[@{@"label": @"bare", @"path": library}]},
+                             @"pipelines": @{@"compute_pipelines": pipes}};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:script options:0 error:&err];
+    if (![data writeToFile:path options:0 error:&err]) return fail("cannot write Metal pipeline script", err);
+    return 0;
+}
+
 static int build_archive(NSString *library, NSString *path) {
     NSError *err = nil;
     NSURL *out = [NSURL fileURLWithPath:path];
@@ -71,28 +97,39 @@ static int build_archive(NSString *library, NSString *path) {
     }
     unlink(path.fileSystemRepresentation);
     if (![archive serializeToURL:out error:&err]) return fail("cannot serialize archive", err);
+    return 0;
+}
 
-    NSMutableData *file = [NSMutableData dataWithContentsOfURL:out];
-    unlink(path.fileSystemRepresentation);
+static int patch_archive(NSString *path) {
+    NSURL *out = [NSURL fileURLWithPath:path];
+    NSError *err = nil;
+    NSMutableData *file = [NSMutableData dataWithContentsOfURL:out options:0 error:&err];
+    if (!file) return fail("cannot read archive", err);
     uint8_t *p = (uint8_t *)file.mutableBytes, *end = p + file.length;
 
-    struct { uint8_t *ptr; size_t len; } secs[32];
+    enum { MAX_SECTIONS = 2048 };
+    struct { uint8_t *ptr; size_t len; } secs[MAX_SECTIONS];
     int nsec = 0;
     const uint8_t magic[4] = {0xcf, 0xfa, 0xed, 0xfe};
-    for (uint8_t *scan = p; scan + sizeof(struct mach_header_64) <= end && nsec < 32; ) {
+    for (uint8_t *scan = p; (size_t)(end - scan) >= sizeof(struct mach_header_64); ) {
         uint8_t *m = (uint8_t *)find_bytes(scan, end, magic, 4);
-        if (!m) break;
+        if (!m || (size_t)(end - m) < sizeof(struct mach_header_64)) break;
+        scan = m + 4;
+        if ((uintptr_t)m % _Alignof(struct mach_header_64)) continue;
         const struct mach_header_64 *mh = (const struct mach_header_64 *)m;
-        if (mh->ncmds > 0 && mh->ncmds < 64 && mh->sizeofcmds < (size_t)(end - m)) {
-            const uint8_t *lc = m + sizeof(*mh);
-            for (uint32_t i = 0; i < mh->ncmds; i++) {
+        if (mh->ncmds > 0 && mh->ncmds < 64 && mh->sizeofcmds <= (size_t)(end - m) - sizeof(*mh)) {
+            const uint8_t *lc = m + sizeof(*mh), *limit = lc + mh->sizeofcmds;
+            for (uint32_t i = 0; i < mh->ncmds && (size_t)(limit - lc) >= sizeof(struct load_command); i++) {
                 const struct load_command *cmd = (const struct load_command *)lc;
-                if (cmd->cmdsize == 0 || lc + cmd->cmdsize > end) break;
+                if (cmd->cmdsize < sizeof(*cmd) || cmd->cmdsize % 8 || cmd->cmdsize > (size_t)(limit - lc)) break;
                 if (cmd->cmd == LC_SEGMENT_64) {
                     const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                    if (cmd->cmdsize < sizeof(*seg) || seg->nsects > (cmd->cmdsize - sizeof(*seg)) / sizeof(struct section_64)) break;
                     const struct section_64 *sec = (const struct section_64 *)(seg + 1);
                     for (uint32_t s = 0; s < seg->nsects; s++) {
-                        if (!strcmp(sec[s].sectname, "__text") && sec[s].size > 0 && nsec < 32) {
+                        if (!strncmp(sec[s].sectname, "__text", sizeof sec[s].sectname) && sec[s].size > 0) {
+                            if (nsec == MAX_SECTIONS || sec[s].offset > (size_t)(end - m) ||
+                                sec[s].size > (size_t)(end - m) - sec[s].offset) return fail("invalid archive sections", nil);
                             secs[nsec].ptr = m + sec[s].offset;
                             secs[nsec].len = (size_t)sec[s].size;
                             nsec++;
@@ -102,14 +139,13 @@ static int build_archive(NSString *library, NSString *path) {
                 lc += cmd->cmdsize;
             }
         }
-        scan = m + 4;
     }
-    if (nsec != KERNELS) {
-        fprintf(stderr, "agx: expected %d Mach-O __text sections, found %d\n", KERNELS, nsec);
+    if (nsec < KERNELS) {
+        fprintf(stderr, "agx: expected at least %d Mach-O __text sections, found %d\n", KERNELS, nsec);
         return 1;
     }
 
-    uint8_t used[32] = {0};
+    uint8_t used[MAX_SECTIONS] = {0};
     for (int k = 0; k < KERNELS; k++) {
         const char *kn = kernels[k].name.UTF8String;
         const uint8_t *ours = kernels[k].code;
@@ -234,7 +270,8 @@ static int verify_archive(NSString *library, NSString *path) {
         { 64,  128, 128, 64 },
         { 93,  256, 128, 64 },
         { 128, 4096, 128, 64 },
-        { 128, 4096, 128, 32 },
+        { 128, 4096, 256, 128 },
+        { 256, 4096, 256, 32 },
     };
     for (size_t si = 0; si < sizeof shapes / sizeof shapes[0]; si++) {
         int R = shapes[si].rows, C = shapes[si].cols, nb = C / 32, nt = (R + 31) / 32;
@@ -322,26 +359,29 @@ static int verify_archive(NSString *library, NSString *path) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
+        if (argc == 4 && !strcmp(argv[1], "--plan")) return plan(@(argv[2]), @(argv[3]), NO);
+        if (argc == 4 && !strcmp(argv[1], "--plan-all")) return plan(@(argv[2]), @(argv[3]), YES);
         if (argc == 4 && strcmp(argv[1], "--verify") == 0) {
             NSString *lib = [NSString stringWithUTF8String:argv[2]];
             NSString *out = [NSString stringWithUTF8String:argv[3]];
             return verify_archive(lib, out);
         }
-        if (argc != 3) {
-            fprintf(stderr, "usage: agx gpu.metallib out.archive\n");
+        int offline = argc == 4 && !strcmp(argv[1], "--patch");
+        if (argc != 3 && !offline) {
+            fprintf(stderr, "usage: agx [--patch | --verify | --plan | --plan-all] gpu.metallib output\n");
             return 1;
         }
-        NSString *lib = [NSString stringWithUTF8String:argv[1]];
-        NSString *out = [NSString stringWithUTF8String:argv[2]];
-        if (build_archive(lib, out)) return 1;
+        NSString *lib = @(argv[1 + offline]), *out = @(argv[2 + offline]);
+        if (!offline && build_archive(lib, out)) return 1;
+        if (patch_archive(out)) { unlink(out.fileSystemRepresentation); return 1; }
         // Verify in a FRESH process so Metal's in-process MTLFunction pipeline cache cannot mask our patched code!
-        char *vargv[] = { argv[0], "--verify", argv[1], argv[2], NULL };
+        char *vargv[] = { argv[0], "--verify", argv[1 + offline], argv[2 + offline], NULL };
         pid_t pid = 0;
         int rc = posix_spawn(&pid, argv[0], NULL, NULL, vargv, environ);
-        if (rc != 0) { unlink(argv[2]); fprintf(stderr, "agx: posix_spawn failed (%d)\n", rc); return 1; }
+        if (rc != 0) { unlink(out.fileSystemRepresentation); fprintf(stderr, "agx: posix_spawn failed (%d)\n", rc); return 1; }
         int status = 0;
         if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            unlink(argv[2]);
+            unlink(out.fileSystemRepresentation);
             return 1;
         }
     }

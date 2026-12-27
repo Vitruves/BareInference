@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // The passes of src/arch against llama.cpp, on small random models: build/arch FILE.gguf... Each file runs in its own process.
 // llama.cpp rounds the input of products with quantized weights to 8 bits, which alone gives an NMSE of 1e-3 to 1e-2. FILE=REFERENCE lets
 // it read another file instead, the same weights as F32 (llama-quantize --allow-requantize FILE REFERENCE f32): then only our errors count.

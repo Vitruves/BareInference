@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Metis 1.6: the layers of the file run several times, over a few residual streams mixed with fixed weights for each pass.
 // A small memory over the depth goes along with every token: attention layers and the ends of the passes write an entry,
 // each layer first reads all of them into the streams. The routers see a summary of the state and of the experts chosen so far.

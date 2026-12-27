@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Pure ARM64 + Apple AMX BLAS/GEMM engine tailored for CPU LLM inference.
 // Zero external frameworks (replaces Accelerate cblas_sgemm / BNNS in hand-written assembly),
 // zero weight repacking (streams all 20 GGML quantizations directly from mmap into L1 tiles).
@@ -14,6 +18,7 @@
 // AMX instruction encodings: https://github.com/corsix/amx
 #include "stage.h"
 #include "gguf.h"
+#include "iq3.h"
 #include "hybrid.h"
 
 .macro AMX op, reg
@@ -21,9 +26,11 @@
 .endm
 .macro LDX reg
     AMX     0, \reg
+    LOAD_FOUR 0, \reg
 .endm
 .macro LDY reg
     AMX     1, \reg
+    LOAD_FOUR 1, \reg
 .endm
 .macro STZ reg
     AMX     5, \reg
@@ -104,7 +111,7 @@ q4_0_high:                                  // high byte of fp16(q - 8): the low
 
 // ---------------------------------------------------------------- detection & allocation
 
-// int64_t amx_fp_available(void): 1 on Apple M2/M3 chips (AMX2+/AMX3 with FOUR_REGS, FMA32, FMA16)
+// int64_t amx_fp_available(void): 1 on Apple M1 (only if built for it), M2 and M3 chips (AMX2+/AMX3 with FOUR_REGS, FMA32, FMA16)
 FUNC amx_fp_available
     stp     x29, x30, [sp, #-32]!
     mov     x29, sp
@@ -124,6 +131,9 @@ FUNC amx_fp_available
     cmp     w9, w10
     cinc    x0, x0, eq
 .endm
+#ifdef BARE_M1
+    FPFAM   0x1b58, 0x8bb3                  // M1 / M1 Pro / M1 Max / M1 Ultra (FIRESTORM_ICESTORM)
+#endif
     FPFAM   0xda33, 0xd83d                  // M2 / M2 Pro / M2 Max / M2 Ultra (BLIZZARD_AVALANCHE)
     FPFAM   0xfa33, 0x415e                  // M3 (IBIZA)
     FPFAM   0x5f4d, 0xea93                  // M3 Pro (LOBOS)
@@ -772,7 +782,125 @@ pack_tile_bf16:
     b.ne    1b
     ret
 
-// 6. Universal zero-copy packer for ALL remaining GGML types (Q4_K, Q5_K, Q6_K, Q3_K, Q2_K,
+// IQ2_S, IQ3_XXS and IQ3_S: the signed grid entry times (2s + 1) is at most
+// 62 * 31, exactly representable in half, including the division by 4 or 8.
+// Multiplying by d last rounds just once, as in the FP32 packer below.
+.macro IQ_HALF codes, scale, shift
+    smull   v0.8h, \codes\().8b, \scale\().8b
+    smull2  v1.8h, \codes\().16b, \scale\().16b
+.if \shift
+    scvtf   v0.8h, v0.8h, #\shift
+    scvtf   v1.8h, v1.8h, #\shift
+.else
+    scvtf   v0.8h, v0.8h
+    scvtf   v1.8h, v1.8h
+.endif
+    fmul    v0.8h, v0.8h, v4.h[0]
+    fmul    v1.8h, v1.8h, v4.h[0]
+    stp     q0, q1, [x7], #32
+.endm
+.macro IQ2_PAIR dst, at
+    ubfx    x9, x13, #\at, #10
+    ubfx    x16, x13, #(\at + 16), #10
+    ldr     d\dst, [x15, x9, lsl #3]
+    ldr     d24, [x15, x16, lsl #3]
+    zip1    v\dst\().2d, v\dst\().2d, v24.2d
+.endm
+.macro IQ_TILE kind, shift, ahead
+.ifc \kind, IQ2
+    IQ_SIGN_CONST
+    adrp    x15, _iq2_s_grid@GOTPAGE
+    ldr     x15, [x15, _iq2_s_grid@GOTPAGEOFF]
+    movz    w9, #0xfe00
+    movk    w9, #0xfafc, lsl #16
+    fmov    s31, w9                         // 0, -2, -4, -6
+.endif
+    mov     x5, #0
+1:  mov     x7, x6                          // AT_DQ: 8 rows of 256 halves
+    mov     w8, #8
+2:  prfm    pldl1keep, [x0, #\ahead]
+.ifc \kind, IQ2
+    ldr     h4, [x0]
+    add     x10, x0, #2
+    ldur    q8, [x0, #34]
+    ldur    q9, [x0, #50]
+    ldur    d15, [x0, #66]
+    ldur    d10, [x0, #74]
+    ushr    v11.8b, v10.8b, #4
+    zip1    v10.16b, v10.16b, v11.16b
+    movi    v11.16b, #15
+    and     v10.16b, v10.16b, v11.16b
+    movi    v11.16b, #1
+    sli     v11.16b, v10.16b, #1
+    mov     v10.16b, v11.16b
+.else
+    IQ3_HEAD \kind, 1
+.endif
+    mov     w11, #8
+3:  dup     v5.16b, v10.b[0]
+.ifc \kind, IQ2
+    dup     v6.16b, v10.b[1]
+    ext     v10.16b, v10.16b, v10.16b, #2
+    ldr     s24, [x10], #4
+    dup     v25.8b, v15.b[0]
+    ext     v15.8b, v15.8b, v15.8b, #1
+    ushl    v25.8b, v25.8b, v31.8b
+    zip1    v24.8b, v24.8b, v25.8b
+    fmov    x13, d24
+    IQ2_PAIR 2, 0
+    IQ2_PAIR 3, 32
+    IQ_SIGNS 2, 3
+    IQ_HALF v2, v5, \shift
+    IQ_HALF v3, v6, \shift
+.else
+    ext     v10.8b, v10.8b, v10.8b, #1
+    IQ3_32  \kind, 2, 3
+    IQ_HALF v2, v5, \shift
+    IQ_HALF v3, v5, \shift
+.endif
+    subs    w11, w11, #1
+    b.ne    3b
+    add     x0, x0, x1
+    subs    w8, w8, #1
+    b.ne    2b
+    mov     x7, x6
+    add     x8, x4, x5
+    mov     w11, #32
+4:  .irp    i, 0, 1, 2, 3, 4, 5, 6, 7
+    ldr     q\i, [x7, #(\i * 512)]
+    .endr
+    TRANSPOSE 8, h
+    .irp    i, 16, 17, 18, 19, 20, 21, 22, 23
+    str     q\i, [x8, #((\i - 16) * 64)]
+    .endr
+    add     x7, x7, #16
+    add     x8, x8, #512
+    subs    w11, w11, #1
+    b.ne    4b
+    add     x5, x5, #16
+    cmp     x5, #64
+    b.ne    1b
+    LOAD_D8_D15
+    ret
+.endm
+.p2align 4
+pack_tile_iq:
+    cmp     x2, #32                         // leave partial tiles to the zero-padding path
+    b.lo    pack_tile_any
+    cmp     x3, #256
+    b.ne    pack_tile_any
+    SAVE_D8_D15
+    cmp     x5, #TYPE_IQ3_S
+    b.eq    5f
+    cmp     x5, #TYPE_IQ2_S
+    b.eq    6f
+    IQ3_CONST XXS
+    IQ_TILE XXS, 2, 192
+5:  IQ3_CONST S
+    IQ_TILE S, 0, 216
+6:  IQ_TILE IQ2, 3, 160
+
+// 6. Universal zero-copy packer for remaining GGML types (Q3_K, Q2_K,
 //    Q5_0, Q5_1, IQ4_NL, IQ4_XS, MXFP4, TQ1_0, TQ2_0).
 //    x0=W, x1=rb, x2=rem_rows, x3=kc, x4=dst, x5=type, x6=tmp_f32 ([8][256] floats)
 .p2align 4
@@ -1369,6 +1497,14 @@ pack_tile_bp4:
     lsl     x2, x27, #3                     // kb_blk = kb * 8
     b       _k_bp4_unpack_f16
 
+// 6h. Universal .bare 32-row tile FP16 unpacker (B4A, B16, B2, B3, B4I, B4M, B5, B6, VQ2, VQ3)
+//     x0 = tile_ptr, x2 = rem_rows, x3 = kc, x4 = dst, x5 = type
+.p2align 4
+pack_tile_bare_any:
+    mov     x1, x0                          // tile
+    mov     x0, x5                          // type
+    b       _k_bare_unpack_f16
+
 // Dispatch weight tile packer by ggml_type:
 //   x0=W, x1=rb, x2=rem_rows, x3=kc, x4=dst, x5=type, x6=tmp_f32
 .p2align 4
@@ -1379,7 +1515,14 @@ pack_tile_dispatch:
     b.eq    pack_tile_b4
     cmp     x5, #TYPE_B8
     b.eq    pack_tile_b8
-    cmp     x5, #TYPE_Q4_0
+    // All other .bare 32-row tiles (B4A, B2..B6, B16, VQ2, VQ3; exclude MXFP4=39)
+    cmp     x5, #TYPE_B4
+    b.lo    10f
+    cmp     x5, #TYPE_MXFP4
+    b.eq    10f
+    cmp     x5, #TYPE_B12
+    b.ls    pack_tile_bare_any
+10: cmp     x5, #TYPE_Q4_0
     b.eq    pack_tile_q4_0
     cmp     x5, #TYPE_Q8_0
     b.eq    pack_tile_q8_0
@@ -1391,6 +1534,12 @@ pack_tile_dispatch:
     b.eq    pack_tile_q5_k
     cmp     x5, #TYPE_Q6_K
     b.eq    pack_tile_q6_k
+    cmp     x5, #TYPE_IQ2_S
+    b.eq    pack_tile_iq
+    cmp     x5, #TYPE_IQ3_XXS
+    b.eq    pack_tile_iq
+    cmp     x5, #TYPE_IQ3_S
+    b.eq    pack_tile_iq
     cmp     x5, #TYPE_Q4_1
     b.eq    pack_tile_q4_1
     cmp     x5, #TYPE_F16
@@ -2139,17 +2288,19 @@ _stage_matmul_amx:
     bl      _bare_type_row_bytes
     str     x0, [sp, #SM_CBYTES]
 
-    // If this is a packed .bare file (E_LAYERS_R4 == E_LAYERS) with TYPE_Q8_0, weights are in R4 layout.
-    // For 32-row .bare v2 tiles (B4, B8), kb advances by 32 * cbytes; for BP4 (per-tile planes), CBYTES = 0 (kb_blk via x27).
+    // For ALL 32-row .bare tiles (B4, B8, B4A, B2..B6, B16, VQ2, VQ3), kb advances by 32 * cbytes; for BP4, CBYTES = 0.
     ldr     x9, [sp, #SM_TYPE]
     cmp     x9, #TYPE_BP4
     b.ne    001f
     str     xzr, [sp, #SM_CBYTES]
     b       0f
-001:sub     x10, x9, #TYPE_B4
-    cmp     x10, #1
+001:cmp     x9, #TYPE_B4
+    b.lo    00f
+    cmp     x9, #TYPE_MXFP4
+    b.eq    00f
+    cmp     x9, #TYPE_B12
     b.hi    00f
-    lsl     x0, x0, #5                      // 32 * cbytes per KC=256 chunk of a 32-row tile
+    lsl     x0, x0, #5                      // 32 * cbytes per KC=256 chunk of any 32-row .bare tile
     str     x0, [sp, #SM_CBYTES]
     b       0f
 00: cmp     x9, #TYPE_Q8_0
@@ -2245,7 +2396,16 @@ fp16_loop:
 
 3:  // Multiply (W0, W1) against every 32-token panel p = 0 .. n_panels - 1. The sums of a panel are added up once the next
     // product is on its way: the AMX unit always has work, and this core does not wait for results it asked for just now.
-    mov     x23, #0                         // panel p
+    // In SME mode, hoist smstart/smstop outside the entire panel loop (saves d8..d15 in unused AT_STZ scratch)!
+    ldr     x9, [sp, #SM_SME]
+    cbz     x9, 39f
+    add     x10, x21, #AT_STZ
+    stp     d8, d9, [x10, #0]
+    stp     d10, d11, [x10, #16]
+    stp     d12, d13, [x10, #32]
+    stp     d14, d15, [x10, #48]
+    .inst   0xd503477f                      // smstart (hoisted across all panels)
+39: mov     x23, #0                         // panel p
 4:  ldr     x9, [sp, #SM_NPANELS]
     cmp     x23, x9
     b.hs    45f
@@ -2268,7 +2428,7 @@ fp16_loop:
     bl      panel_sums
     bl      accumulate_64
     b       43f
-41: // ARMv9 SME 2-way FP16->FP32 path: W0 -> cols 0..31, W1 -> cols 32..63
+41: // ARMv9 SME 2-way FP16->FP32 path: W0 -> cols 0..31, W1 -> cols 32..63 (already in Streaming SVE!)
     mov     x1, x2                          // X_panel
     mov     x2, x3                          // kc
     mov     x3, x4                          // C_acc (cols 0..31)
@@ -2276,7 +2436,7 @@ fp16_loop:
     // x5 is already scales!
     mov     x6, #256                        // c_stride_bytes (64 floats)
     mov     w7, w8                          // first_chunk
-    bl      _sme_fmopa_f16_32x32_chunk
+    bl      _sme_fmopa_f16_32x32_inner
     cmp     x26, #32
     b.ls    43f
     add     x0, x21, #AT_W1
@@ -2299,14 +2459,21 @@ fp16_loop:
     mov     x6, #256
     cmp     x27, #0
     cset    w7, eq
-    bl      _sme_fmopa_f16_32x32_chunk
+    bl      _sme_fmopa_f16_32x32_inner
 43: add     x23, x23, #1
     b       4b
 45: ldr     x9, [sp, #SM_SME]
-    cbnz    x9, 46f
+    cbnz    x9, 455f
     sub     x9, x23, #1                     // the last panel
     bl      panel_sums
     bl      accumulate_64
+    b       46f
+455:.inst   0xd503467f                      // smstop (once per kb!)
+    add     x10, x21, #AT_STZ
+    ldp     d8, d9, [x10, #0]
+    ldp     d10, d11, [x10, #16]
+    ldp     d12, d13, [x10, #32]
+    ldp     d14, d15, [x10, #48]
 46: add     x27, x27, #1
     b       2b
 
@@ -3095,9 +3262,14 @@ FUNC bare_amx_qgemm
     bl      _bare_type_row_bytes
     ldr     x9, [x19, #QG_TYPE]
     cmp     x9, #TYPE_BP4
-    csel    x0, xzr, x0, eq
-    sub     x10, x9, #TYPE_B4
-    cmp     x10, #1
+    b.ne    24f
+    mov     x0, #0
+    b       25f
+24: cmp     x9, #TYPE_B4
+    b.lo    25f
+    cmp     x9, #TYPE_MXFP4
+    b.eq    25f
+    cmp     x9, #TYPE_B12
     b.hi    25f
     lsl     x0, x0, #5
 25: str     x0, [x19, #QG_CBYTES]
@@ -3298,7 +3470,14 @@ qg_work_job:                                // x0 = qg_req, x1 = tid (0..3)
 3:  ldr     x9, [x19, #QG_N]
     add     x24, x9, #31
     lsr     x24, x24, #5                    // n_panels
-    mov     x23, #0
+    cbz     x22, 39f
+    add     x10, x21, #AT_STZ
+    stp     d8, d9, [x10, #0]
+    stp     d10, d11, [x10, #16]
+    stp     d12, d13, [x10, #32]
+    stp     d14, d15, [x10, #48]
+    .inst   0xd503477f                      // smstart (hoisted across all panels)
+39: mov     x23, #0
 4:  cmp     x23, x24
     b.hs    45f
     add     x0, x21, #AT_W0
@@ -3333,7 +3512,7 @@ qg_work_job:                                // x0 = qg_req, x1 = tid (0..3)
     mov     x4, x6
     mov     x6, #256
     mov     w7, w8
-    bl      _sme_fmopa_f16_32x32_chunk
+    bl      _sme_fmopa_f16_32x32_inner
     cmp     x26, #32
     b.ls    43f
     add     x0, x21, #AT_W1
@@ -3356,10 +3535,17 @@ qg_work_job:                                // x0 = qg_req, x1 = tid (0..3)
     mov     x6, #256
     cmp     x27, #0
     cset    w7, eq
-    bl      _sme_fmopa_f16_32x32_chunk
+    bl      _sme_fmopa_f16_32x32_inner
 43: add     x23, x23, #1
     b       4b
-45: add     x27, x27, #1
+45: cbz     x22, 46f
+    .inst   0xd503467f                      // smstop
+    add     x10, x21, #AT_STZ
+    ldp     d8, d9, [x10, #0]
+    ldp     d10, d11, [x10, #16]
+    ldp     d12, d13, [x10, #32]
+    ldp     d14, d15, [x10, #48]
+46: add     x27, x27, #1
     b       2b
 5:  add     x0, x21, #AT_CACC
     ldr     x1, [x19, #QG_C]

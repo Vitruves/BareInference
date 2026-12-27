@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // ZAYA1: attention whose queries and keys pass two short convolutions over the tokens, a router with layers of its own that
 // remembers what it said in the layer below, one expert per token or none, and learned scales on both sides of each addition.
 #include "moe.h"

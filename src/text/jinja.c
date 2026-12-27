@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Pure-C Jinja2 chat-template engine (zero external dependencies).
 // Executes real GGUF `tokenizer.chat_template` templates (Qwen3, Qwen3.5, Gemma 4, Llama 3,
 // Mistral, Phi-3, DeepSeek, ChatML, ...) with full support for macros, namespace, set-blocks,
@@ -568,11 +572,12 @@ typedef struct {
     int depth;
     int failed;
     int jump;                   // JN_BREAK or JN_CONTINUE, until the loop sees it
+    int idle;                   // > 0: this part of an expression does not count. It is read to find its end: nothing is called, nothing fails
     char err[256];
 } jctx;
 
 static void jctx_fail(jctx *c, const char *fmt, ...) {
-    if (c->failed) return;
+    if (c->failed || c->idle) return;
     c->failed = 1;
     va_list ap; va_start(ap, fmt);
     vsnprintf(c->err, sizeof c->err, fmt, ap);
@@ -918,6 +923,7 @@ static jval *apply_filter(jctx *c, const char *name, jval *val, jval **args, siz
 
 static jval *call_method(jctx *c, jval *obj, const char *m, jval **args, size_t nargs) {
     jpool *p = &c->pool;
+    if (c->idle) return jv_undef(p);        // append, pop and update change things
     if (obj->kind == JV_DICT || obj->kind == JV_NS) {
         if (!strcmp(m, "get")) {
             jval *def = nargs > 1 ? args[1] : jv_none(p);
@@ -1025,6 +1031,7 @@ static void parse_call_args(exst *st, jval **args, size_t *nargs, jkv *kws, size
 }
 
 static jval *call_macro(jctx *c, const jmacro *mc, jval **args, size_t nargs, jkv *kws, size_t nkws) {
+    if (c->idle) return jv_undef(&c->pool);
     if (c->depth > 64) { jctx_fail(c, "chat template recursion too deep"); return jv_cstr(&c->pool, ""); }
     c->depth++;
     scope_push(c);
@@ -1364,14 +1371,15 @@ static jval *ex_not(exst *st) {
     return ex_cmp(st);
 }
 
-// Both sides are evaluated, as they are parsed at the same time: a failure in the one that does not count is forgotten.
+// Evaluation goes along with parsing, so what does not count is still read, with idle set.
 static jval *ex_and(exst *st) {
     jval *l = ex_not(st);
     while (ematch_kw(st, "and")) {
-        int failed = st->ctx->failed;
+        int off = !jv_truthy(l);
+        st->ctx->idle += off;
         jval *r = ex_not(st);
-        if (!jv_truthy(l)) { st->ctx->failed = failed; continue; }
-        l = r;
+        st->ctx->idle -= off;
+        if (!off) l = r;
     }
     return l;
 }
@@ -1379,26 +1387,56 @@ static jval *ex_and(exst *st) {
 static jval *ex_or(exst *st) {
     jval *l = ex_and(st);
     while (ematch_kw(st, "or")) {
-        int failed = st->ctx->failed;
+        int off = jv_truthy(l);
+        st->ctx->idle += off;
         jval *r = ex_and(st);
-        if (jv_truthy(l)) { st->ctx->failed = failed; continue; }
-        l = r;
+        st->ctx->idle -= off;
+        if (!off) l = r;
     }
     return l;
 }
 
-static jval *ex_expr(exst *st) {
-    int before = st->ctx->failed;
-    jval *v = ex_or(st);
-    if (ematch_kw(st, "if")) {
-        int first = st->ctx->failed;
-        st->ctx->failed = before;
-        int yes = jv_truthy(ex_or(st)), cond = st->ctx->failed;
-        jval *els = ematch_kw(st, "else") ? ex_expr(st) : jv_cstr(&st->ctx->pool, "");
-        if (yes) { st->ctx->failed = cond | first; return v; }
-        return els;
+// Does "if" follow the expression that begins here, outside of all brackets?
+static int conditional(const exst *st) {
+    int depth = 0;
+    for (size_t i = st->pos; i < st->n; i++) {
+        const extok *t = &st->toks[i];
+        if (t->kind == EX_LP || t->kind == EX_LB || t->kind == EX_LC) depth++;
+        else if (t->kind == EX_RP || t->kind == EX_RB || t->kind == EX_RC) { if (!depth--) return 0; }
+        else if (depth) continue;
+        else if (t->kind == EX_COMMA || t->kind == EX_COLON || t->kind == EX_EOF) return 0;
+        else if (t->kind == EX_IDENT && i > st->pos && st->toks[i - 1].kind != EX_DOT) {
+            if (!strcmp(t->s, "if")) return 1;
+            if (!strcmp(t->s, "else")) return 0;
+        }
     }
-    return v;
+    return 0;
+}
+
+// A if CONDITION else B: the condition comes first, then A or B
+static jval *ex_expr(exst *st) {
+    jctx *c = st->ctx;
+    size_t at = st->pos;
+    if (!conditional(st)) return ex_or(st);
+    c->idle++;
+    ex_or(st);
+    c->idle--;
+    if (!ematch_kw(st, "if")) { st->pos = at; return ex_or(st); }
+    int yes = jv_truthy(ex_or(st)) && !c->idle;
+    jval *v = NULL;
+    if (yes) {
+        size_t after = st->pos;
+        st->pos = at;
+        v = ex_or(st);
+        st->pos = after;
+    }
+    if (ematch_kw(st, "else")) {
+        c->idle += yes;
+        jval *other = ex_expr(st);
+        c->idle -= yes;
+        if (!yes) v = other;
+    }
+    return v ? v : jv_cstr(&c->pool, "");
 }
 
 static jval *eval_expr_str(jctx *c, const char *s) {

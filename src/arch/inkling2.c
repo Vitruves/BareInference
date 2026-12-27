@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Inkling 2: no RoPE but a bias for each distance that depends on the token, a sink that every token makes for itself, short
 // convolutions over tokens after k, v and both blocks, and a mix of the states of earlier blocks in front of every block.
 // The loop variant runs the layers in the middle several times; from the second pass on they read messages of the pass before.
@@ -149,21 +153,7 @@ static void clip(float *x, int64_t n, float most) {
 
 // ---- a convolution whose weights are those of the file for each channel plus one of the token for each head
 static void token_conv(const tconv *v, int64_t c0, int64_t d, float *x, int64_t stride, const float *more, int64_t ms, float scale, int64_t n) {
-    int64_t old = v->taps - 1;
-    float keep[old][d];
-    #define ROW(i) ((i) >= 0 ? x + (i) * stride : v->hist + (old + (i)) * v->ch + c0)
-    for (int64_t k = 0; k < old; k++) memcpy(keep[k], ROW(n - old + k), (size_t)d * 4);
-    for (int64_t t = n - 1; t >= 0; t--) {                      // backwards: a row is read by those after it
-        const float *p[16];
-        for (int64_t k = 0; k <= old; k++) p[k] = ROW(t - old + k);
-        for (int64_t i = 0; i < d; i += 4) {
-            float32x4_t s = VF(0);
-            for (int64_t k = 0; k <= old; k++) s = vfmaq_f32(s, vld1q_f32(p[k] + i), vfmaq_n_f32(vld1q_f32(v->w + k * v->ch + c0 + i), VF(scale), more[t * ms + old - k]));
-            vst1q_f32(x + t * stride + i, s);
-        }
-    }
-    #undef ROW
-    for (int64_t k = 0; k < old; k++) memcpy(v->hist + k * v->ch + c0, keep[k], (size_t)d * 4);
+    k_token_conv(&(conv_run){v->w + c0, NULL, v->hist + c0, x, v->ch * 4, stride * 4, n, v->taps, d, 0, more, ms * 4, scale});
 }
 static void conv_job(actx *c, int64_t j, void *p) {         // a head of k or v for all tokens
     const arg *g = p;
@@ -191,17 +181,6 @@ static void query_job(actx *c, int64_t t, void *p) {
     if (tau != 1.0f) { k_scale(q, (size_t)(H * hd), tau); k_scale(r, (size_t)(H * n), tau); }
     for (int64_t h = 0; h < H; h++) k_to_f16(d->qh + (t * H + h) * hd, q + h * hd, (size_t)hd);
 }
-// the bias of the last n distances: sum of r[i] table[i], all rows in one pass
-static void bias(float *out, const float *table, int64_t s, const float *r, int64_t n_rel, int64_t n) {
-    for (int64_t i = 0; i < n; i += 16) {
-        float32x4x4_t o = {{VF(0), VF(0), VF(0), VF(0)}};
-        for (int64_t j = 0; j < n_rel; j++) {
-            float32x4x4_t v = vld1q_f32_x4(table + j * s + i);
-            for (int k = 0; k < 4; k++) o.val[k] = vfmaq_n_f32(o.val[k], v.val[k], r[j]);
-        }
-        vst1q_f32_x4(out + i, o);
-    }
-}
 static void attend_job(actx *c, int64_t j, void *p) {       // a head of keys and the heads of queries that share it, for a token
     const arg *g = p;
     const ink *d = g->d;
@@ -212,7 +191,8 @@ static void attend_job(actx *c, int64_t j, void *p) {       // a head of keys an
     int64_t first = (c->pos + t + 1 - len) % kv->ring, n = len < kv->ring - first ? len : kv->ring - first;
     int64_t from = len < l->extent ? (l->extent - len) & ~(int64_t)15 : 0;      // distances that do not exist yet
     float *near = c->scratch, *out = d->q + t * A_STRIDE(H * hd) + h * share * hd;
-    for (int64_t i = 0; i < share; i++) bias(near + i * s + from, l->table + from, s, d->r + t * rs + (h * share + i) * d->n_rel, d->n_rel, l->extent - from);
+    for (int64_t i = 0; i < share; i++)                         // the bias of each distance: sum of r[i] table[i]
+        k_mix_rows(near + i * s + from, l->table + from, s, d->r + t * rs + (h * share + i) * d->n_rel, d->n_rel, l->extent - from);
     k_attend_runs(d->qh + (t * H + h * share) * hd, kv->k + h * kv->ring * hd, kv->v + h * kv->ring * hd, out, share, hd, hd,
                   (arun[2]){{(int32_t)first, (int32_t)n}, {0, (int32_t)(len - n)}}, 2, 1.0f / sqrtf((float)hd), 0,
                   d->s + t * A_STRIDE(H) + h * share, near, s, l->extent);

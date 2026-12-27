@@ -1,3 +1,7 @@
+// BareInference. Copyright (c) 2026 Johan H.G. Natter. All rights reserved.
+// This file is public so that it can be read. It is not open source: without a prior written permission, the
+// BareInference License, version 1 (see LICENSE) forbids any commercial use, any modification, any redistribution,
+// any reuse of this code in another project, and its use to train, tune or evaluate a machine learning model.
 // Universal chat template, GGUF Jinja2 rendering, special-token splitting, and sampling defaults.
 #include "model.h"
 #include <stdio.h>
@@ -123,6 +127,18 @@ static char *render(const model *m, const tokenizer *t, const chat_message *msgs
     #undef RENDER
 }
 
+// The tokens of a text, or -1: more than cap. tokenize wants room for as many tokens as there are bytes, and most texts need far fewer
+int64_t model_tokenize_fit(const tokenizer *t, const char *text, size_t len, int32_t *out, int64_t cap) {
+    if (!len) return 0;
+    if ((int64_t)len + 4 <= cap) return tokenize(t, text, len, out);
+    int32_t *ids = malloc((len + 16) * sizeof *ids);
+    if (!ids) bare_fail("out of memory", 0, 0);
+    int64_t n = tokenize(t, text, len, ids);
+    if (n > cap) n = -1; else memcpy(out, ids, (size_t)n * sizeof *ids);
+    free(ids);
+    return n;
+}
+
 // The tokens of text[from..]; with the first token of the model in front when it wants one and from is 0. -1: more than cap
 static int64_t rendered_tokens(const model *m, const tokenizer *t, const char *text, size_t len, size_t from, int32_t *out, int64_t cap) {
     tokenizer inside = *t;
@@ -141,11 +157,13 @@ static int64_t rendered_tokens(const model *m, const tokenizer *t, const char *t
     return n;
 }
 
+char model_chat_error[256];
+
 static int64_t file_chat(const model *m, const tokenizer *t, const chat_message *msgs, int64_t n, int think, int gen,
                          char **rendered, int32_t *out, int64_t cap) {
     size_t len;
     char err[256], *text = render(m, t, msgs, n, think, gen, &len, err);
-    if (!text) bare_fail("the chat template of this file failed: %s", (int64_t)err, 0);
+    if (!text) { snprintf(model_chat_error, sizeof model_chat_error, "the chat template of this file failed: %.200s", err); return CHAT_REFUSED; }
     n = rendered_tokens(m, t, text, len, 0, out, cap);
     if (rendered) *rendered = text; else free(text);
     return n;
@@ -157,7 +175,11 @@ static int64_t file_next_turn(const model *m, const tokenizer *t, const char *te
     const chat_message msgs[] = {{"user", "-", 1}, {"assistant", answer, sizeof answer - 1}, {"user", text, len}};
     size_t all;
     char err[256], *s = render(m, t, msgs, 3, think, 1, &all, err), *at = s ? strstr(s, answer) : NULL;
-    if (!at) bare_fail("the chat template of this file has no room for a second message%s", (int64_t)"", 0);
+    if (!at) {
+        free(s);
+        snprintf(model_chat_error, sizeof model_chat_error, "the chat template of this file has no room for a second message");
+        return CHAT_REFUSED;
+    }
     int64_t n = rendered_tokens(m, t, s, all, (size_t)(at - s) + sizeof answer - 1, out, cap);
     free(s);
     return n;
@@ -232,6 +254,7 @@ int64_t model_chat_ex(const model *m, const tokenizer *t, const char *system_pro
         if (system_prompt && *system_prompt) msgs[k++] = (chat_message){"system", system_prompt, strlen(system_prompt)};
         msgs[k++] = (chat_message){"user", text, len};
         int64_t made = file_chat(m, t, msgs, k, think, 1, rendered_out, out, out_cap);
+        if (made == CHAT_REFUSED) bare_fail("%s", (int64_t)model_chat_error, 0);
         if (made < 0) bare_fail("the prompt is too long", 0, 0);
         return made;
     }
@@ -354,9 +377,8 @@ static int64_t append_spec(const tokenizer *t, const char *s, int32_t *out, int6
 }
 
 static int64_t append_txt(const tokenizer *t, const char *s, size_t len, int32_t *out, int64_t n, int64_t cap) {
-    if (!len) return n;
-    if (n + (int64_t)len + 4 > cap) return -1;
-    return n + tokenize(t, s, len, out + n);
+    int64_t k = model_tokenize_fit(t, s, len, out + n, cap - n);
+    return k < 0 ? -1 : n + k;
 }
 
 // Multi-turn chat formatter supporting all 9 architectures. Returns token count, or -1 if out_cap is too small.
